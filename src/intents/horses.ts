@@ -1,14 +1,17 @@
 import { Bot } from "grammy";
 import { collectList, kv } from "../kv.ts";
 import {
-  DateTime,
   getCurrentDate,
   getUserKey,
   getUserStateSafe,
   stripFirst,
 } from "../helpers.ts";
+import {
+  createHorsesKey,
+  getCasinoHorseRevenueKey,
+} from "../kvKeyParts.ts";
 import type { UserState } from "../types.ts";
-import { ADMINS, CURRENT_KEY } from "../../constants.ts";
+import { ADMINS } from "../../constants.ts";
 import { drawHorses } from "../generators/draw.ts";
 import {
   createSpeeds,
@@ -20,23 +23,20 @@ import { renderFramesToGIF } from "../generators/renderFramesToGIF.ts";
 import { InputFile } from "grammy";
 import { locales } from "../locales.ts";
 import type { KvKey } from "@deno/kv";
+import { isGameChatType } from "../scopeUtils.ts";
 
-export const createHorsesKey = (intentType: string, currentDate: DateTime) => [
-  `${CURRENT_KEY}-intent-horse`,
-  intentType,
-  currentDate.toFormat("MM-dd-yyyy"),
+export { createHorsesKey };
+
+const getHorsesBetsKey = (chatId: number) =>
+  createHorsesKey(chatId, "bet", getCurrentDate());
+
+const getHorsesResultKey = (chatId: number) =>
+  createHorsesKey(chatId, "result", getCurrentDate());
+
+const getHorsesBetByIDKey = (chatId: number, id: string) => [
+  ...getHorsesBetsKey(chatId),
+  id,
 ];
-
-const getCasinoHorseRevenueKey = () => [
-  `${CURRENT_KEY}-intent-horse`,
-  "revenue",
-];
-
-const getHorsesBetsKey = () => createHorsesKey("bet", getCurrentDate());
-
-const getHorsesResultKey = () => createHorsesKey("result", getCurrentDate());
-
-const getHorsesBetByIDKey = (id: string) => [...getHorsesBetsKey(), id];
 
 type HorseResult = {
   winner: number;
@@ -47,19 +47,18 @@ type HorseBet = {
   amount: number;
   horseId: number;
   user: number;
-  chatId?: number; // Added for chat isolation compatibility
 };
 
 const HORSE_COUNT = 4;
 
-const getStakesAndKs = async () => {
+const getStakesAndKs = async (chatId: number) => {
   const stakes = Object.fromEntries(
     Array.from({ length: HORSE_COUNT }, (_, i) => [i, 0]),
   );
-  // const _bets = await kv.list<HorseBet>({ prefix: getHorsesBetsKey() });
 
-  const bets: { key: KvKey; value: HorseBet }[] =
-    await collectList(getHorsesBetsKey());
+  const bets: { key: KvKey; value: HorseBet }[] = await collectList(
+    getHorsesBetsKey(chatId),
+  );
 
   console.log(stakes, bets);
 
@@ -81,12 +80,11 @@ const getStakesAndKs = async () => {
 };
 
 const payoff = async (
+  chatId: number,
   allStakes: { key: KvKey; value: HorseBet }[],
   ks: Koefs,
   winId: number,
 ) => {
-  //getCasinoHorseRevenueKey
-
   let paid = 0;
 
   const sum = allStakes.reduce((acc, v) => acc + v.value.amount, 0);
@@ -113,10 +111,8 @@ const payoff = async (
     Object.fromEntries(userList.map((user) => [user, 0])),
   );
 
-  const ctxChatId = allStakes[0]?.value.chatId || 0; // Use the chat id from stakes for correct payoff user keys
-
   const userStates = await kv.getMany<UserState[]>(
-    userList.map((user) => getUserKey(ctxChatId, user)),
+    userList.map((user) => getUserKey(chatId, user)),
   );
 
   const newUserStates: { key: KvKey; value: UserState }[] = userStates
@@ -150,7 +146,7 @@ const payoff = async (
   allStakes.forEach((stake) => {
     atom.delete(stake.key);
   });
-  atom.sum(getCasinoHorseRevenueKey(), BigInt(totalFee));
+  atom.sum(getCasinoHorseRevenueKey(chatId), BigInt(totalFee));
 
   const { ok } = await atom.commit();
 
@@ -164,14 +160,19 @@ const payoff = async (
 export default (bot: Bot) => {
   bot.command("horserun", async (ctx) => {
     const userId = ctx.from?.id;
+    if (!userId || !ctx.chat) return;
+    if (!isGameChatType(ctx.chat.type) || ctx.chat.type === "private") {
+      return;
+    }
+    if (!ADMINS.includes(userId.toString())) return;
 
-    if (!userId || !ADMINS.includes(userId.toString())) return;
+    const chatId = ctx.chat.id;
 
     ctx.reply("Активность запущена", {
       reply_to_message_id: ctx.update.message?.message_id,
     });
 
-    const { individualStakes, ks } = await getStakesAndKs();
+    const { individualStakes, ks } = await getStakesAndKs(chatId);
 
     const winner = genPlaces(HORSE_COUNT);
 
@@ -180,14 +181,14 @@ export default (bot: Bot) => {
     );
     const gifBuffer = await renderFramesToGIF(buffers, { height, width });
 
-    await kv.set(getHorsesResultKey(), {
+    await kv.set(getHorsesResultKey(chatId), {
       winner: winner,
       image: buffers.at(-1)!,
     });
 
     await ctx.replyWithAnimation(new InputFile(gifBuffer, "horses.gif"));
 
-    const txs = await payoff(individualStakes, ks, winner);
+    const txs = await payoff(chatId, individualStakes, ks, winner);
 
     setTimeout(
       () =>
@@ -213,6 +214,11 @@ export default (bot: Bot) => {
 
   bot.command("horse", async (ctx) => {
     if (!ctx.message?.text || !ctx.from.id) return;
+    if (!ctx.chat || !isGameChatType(ctx.chat.type)) {
+      return;
+    }
+
+    const chatId = ctx.chat.id;
 
     const [action, _horseId, _amount] = stripFirst(ctx.message.text).split(
       /\s+/,
@@ -270,13 +276,12 @@ export default (bot: Bot) => {
 
       await kv
         .atomic()
-        .set(getHorsesBetByIDKey(stakeId), {
+        .set(getHorsesBetByIDKey(chatId, stakeId), {
           user: ctx.from.id,
           amount: amount,
           horseId: horseId - 1,
-          chatId: ctx.chat.id,
-        } as HorseBet & { chatId: number })
-        .set(getUserKey(ctx.chat.id, ctx.from.id), {
+        } as HorseBet)
+        .set(getUserKey(chatId, ctx.from.id), {
           ...user,
           coins: user!.coins - amount,
         })
@@ -289,7 +294,7 @@ export default (bot: Bot) => {
         },
       );
     } else if (action === "result") {
-      const result = await kv.get<HorseResult>(getHorsesResultKey());
+      const result = await kv.get<HorseResult>(getHorsesResultKey(chatId));
 
       if (result.value) {
         const { winner, image } = result.value;
@@ -304,7 +309,7 @@ export default (bot: Bot) => {
         });
       }
     } else if (action === "info") {
-      const { individualStakes, ks } = await getStakesAndKs();
+      const { individualStakes, ks } = await getStakesAndKs(chatId);
 
       return await ctx.reply(
         [

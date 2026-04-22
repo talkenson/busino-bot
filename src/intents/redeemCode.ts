@@ -7,21 +7,21 @@ import {
   createConversation,
 } from "@grammyjs/conversations";
 import { kv } from "../kv.ts";
-import { getCurrentDay, getUserKey } from "../helpers.ts";
+import { getCurrentDay, stripFirst } from "../helpers.ts";
+import { getUserKey } from "../kvKeyParts.ts";
 import type { UserState } from "../types.ts";
 import {
   ADMINS,
   CAPTCHA_ITEMS,
-  CURRENT_KEY,
   DICE_COST,
 } from "../../constants.ts";
+import { getCodeKey } from "../kvKeyParts.ts";
 import type { InlineKeyboardButton, Message } from "grammy/types";
 import { locales } from "../locales.ts";
 import { sendEvent } from "../report/reporter.ts";
 import { createCaptcha } from "../challenges/captcha.ts";
 import { plural } from "../utils.ts";
-
-export const getCodeKey = (id: string) => [`${CURRENT_KEY}-code-treasure`, id];
+import { resolveCodegenTargetChat } from "../scopeUtils.ts";
 
 export type Code =
   | {
@@ -29,7 +29,7 @@ export type Code =
       issuedBy: number;
       issuedAt: number;
       messageId?: number;
-      chatId?: number;
+      chatId: number;
     }
   | {
       active: false;
@@ -38,24 +38,33 @@ export type Code =
 export default (bot: Bot) => {
   bot.command("codegen", async (ctx) => {
     const userId = ctx.from?.id;
+    if (!userId || !ctx.chat || !ctx.message?.text) return;
+    if (!ADMINS.includes(userId.toString())) return;
 
-    if (!userId || !ADMINS.includes(userId.toString())) return;
+    const target = resolveCodegenTargetChat({
+      chatType: ctx.chat.type,
+      ctxChatId: ctx.chat.id,
+      restAfterCommand: stripFirst(ctx.message.text),
+    });
+    if (!target.ok) {
+      return await ctx.reply(target.message);
+    }
 
     const codeText = crypto.randomUUID();
-
     const issueDate = Date.now();
 
-    const code = await kv.set(getCodeKey(codeText), {
+    await kv.set(getCodeKey(codeText), {
       active: true,
-      issuedBy: 0,
+      issuedBy: userId,
       issuedAt: issueDate,
+      chatId: target.targetChatId,
     } as Code);
 
     await sendEvent({
       event_type: "codegen",
       payload: {
         type: "command",
-        chat_id: ctx.chat.id,
+        chat_id: target.targetChatId,
         user_id: userId,
         code_text: codeText,
         issued_at: issueDate,
@@ -364,6 +373,7 @@ export const createFreespinCode = async (userId: number, chatId: number) => {
     active: true,
     issuedBy: userId,
     issuedAt: issueDate,
+    chatId,
   } as Code);
 
   await sendEvent({

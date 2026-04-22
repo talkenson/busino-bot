@@ -17,10 +17,15 @@ import type { UserState } from "../types.ts";
 import { linkFreespinCode } from "./redeemCode.ts";
 import { isMoreRollsAvailable, plural } from "../utils.ts";
 import { sendEvent } from "../report/reporter.ts";
+import { isGameChatType } from "../scopeUtils.ts";
 
 export default (bot: Bot) =>
   bot.on(":dice", async (ctx) => {
     if (ctx.update.message?.dice.emoji === CASINO_DICE) {
+      if (!ctx.chat || !isGameChatType(ctx.chat.type)) {
+        return;
+      }
+
       const { value } = ctx.update.message.dice;
 
       // https://core.telegram.org/api/dice

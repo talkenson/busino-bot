@@ -19,6 +19,13 @@ import { collectList, kv } from "../kv.ts";
 import { formatUserToPlace } from "../utils.ts";
 import { sendEvent, sendEvents } from "../report/reporter.ts";
 import type { UserState } from "../types.ts";
+import {
+  applyRunGetUserGroupChat,
+  applyRunPayGroupChat,
+  isGameChatType,
+  parseRunGetUserArgs,
+  parseRunPayArgs,
+} from "../scopeUtils.ts";
 
 export default (bot: Bot) => {
   bot.command("run", async (ctx) => {
@@ -93,26 +100,21 @@ export default (bot: Bot) => {
         },
       });
     } else if (action === "pay") {
-      const [_userId, _amount] = args;
-      if (
-        !_userId ||
-        !_amount ||
-        isNaN(Number(_amount)) ||
-        isNaN(Number(_userId))
-      ) {
-        await ctx.reply("Хинт: /run pay <user_id> <amount>", {
-          reply_parameters: {
-            message_id: ctx.message?.message_id,
-          },
+      if (!ctx.chat) return;
+      const payParsed = applyRunPayGroupChat(
+        parseRunPayArgs(ctx.chat.type, args),
+        ctx.chat.id,
+      );
+      if (!payParsed.ok) {
+        await ctx.reply(payParsed.message, {
+          reply_parameters: { message_id: ctx.message?.message_id },
         });
         return;
       }
-
-      const forUserId = Number(_userId);
-      const amount = Number(_amount);
+      const { targetChatId, forUserId, amount } = payParsed;
 
       const userState = await kv
-        .get<UserState>(getUserKey(ctx.chat.id, forUserId))
+        .get<UserState>(getUserKey(targetChatId, forUserId))
         .then(
           (state) =>
             state.value ??
@@ -128,7 +130,7 @@ export default (bot: Bot) => {
         coins: userState.coins + amount,
       };
 
-      await kv.set(getUserKey(ctx.chat.id, forUserId), nextUserState);
+      await kv.set(getUserKey(targetChatId, forUserId), nextUserState);
 
       await ctx.reply(
         `Баланс юзера ${userState.displayName} (${forUserId}) \n\
@@ -150,9 +152,20 @@ ${userState.coins}${amount >= 0 ? `+${amount}` : amount} -> ${nextUserState.coin
         },
       });
     } else if (action === "getUser") {
-      const forUserId = Number(args[0]);
+      if (!ctx.chat) return;
+      const getParsed = applyRunGetUserGroupChat(
+        parseRunGetUserArgs(ctx.chat.type, args),
+        ctx.chat.id,
+      );
+      if (!getParsed.ok) {
+        await ctx.reply(getParsed.message, {
+          reply_parameters: { message_id: ctx.message?.message_id },
+        });
+        return;
+      }
+      const { targetChatId, forUserId } = getParsed;
 
-      const userData = await kv.get<UserState>(getUserKey(ctx.chat.id, forUserId));
+      const userData = await kv.get<UserState>(getUserKey(targetChatId, forUserId));
 
       await ctx.reply(JSON.stringify(userData, null, 2), {
         reply_parameters: {
@@ -164,7 +177,8 @@ ${userState.coins}${amount >= 0 ? `+${amount}` : amount} -> ${nextUserState.coin
         "available: \n\
 - usersync \n\
 - userinfo (replied) \n\
-- pay <user_id> <amount>",
+- pay: в группе — /run pay <user_id> <amount>; в личке — /run pay <group_chat_id> <user_id> <amount> \n\
+- getUser: в группе — /run getUser <user_id>; в личке — /run getUser <group_chat_id> <user_id>",
         {
           reply_parameters: {
             message_id: ctx.message?.message_id,
@@ -230,6 +244,10 @@ ${userState.coins}${amount >= 0 ? `+${amount}` : amount} -> ${nextUserState.coin
   });
 
   bot.command("top", async (ctx) => {
+    if (!ctx.chat || !isGameChatType(ctx.chat.type)) {
+      return;
+    }
+
     const users = kv.list<UserState>({ prefix: [CURRENT_KEY, ctx.chat.id.toString()] });
 
     let limit = 15;
@@ -261,7 +279,7 @@ ${userState.coins}${amount >= 0 ? `+${amount}` : amount} -> ${nextUserState.coin
       usersTop.push({
         ...user.value,
         displayName: renames[user.value.displayName] || user.value.displayName,
-        id: user.key[2]?.toString() || user.key[1].toString(), // Support migrated and new schemas
+        id: user.key[2]!.toString(),
       });
     }
 
@@ -329,7 +347,9 @@ ${userState.coins}${amount >= 0 ? `+${amount}` : amount} -> ${nextUserState.coin
 
   bot.command("balance", async (ctx) => {
     const id = ctx.from?.id;
-    if (!id) return;
+    if (!id || !ctx.chat || !isGameChatType(ctx.chat.type)) {
+      return;
+    }
 
     const user = await getUserStateSafe(ctx);
 
