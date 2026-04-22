@@ -47,6 +47,7 @@ type HorseBet = {
   amount: number;
   horseId: number;
   user: number;
+  chatId?: number; // Added for chat isolation compatibility
 };
 
 const HORSE_COUNT = 4;
@@ -112,8 +113,10 @@ const payoff = async (
     Object.fromEntries(userList.map((user) => [user, 0])),
   );
 
+  const ctxChatId = allStakes[0]?.value.chatId || 0; // Use the chat id from stakes for correct payoff user keys
+
   const userStates = await kv.getMany<UserState[]>(
-    userList.map((user) => getUserKey(user)),
+    userList.map((user) => getUserKey(ctxChatId, user)),
   );
 
   const newUserStates: { key: KvKey; value: UserState }[] = userStates
@@ -271,8 +274,9 @@ export default (bot: Bot) => {
           user: ctx.from.id,
           amount: amount,
           horseId: horseId - 1,
-        } as HorseBet)
-        .set(getUserKey(ctx.from.id), {
+          chatId: ctx.chat.id,
+        } as HorseBet & { chatId: number })
+        .set(getUserKey(ctx.chat.id, ctx.from.id), {
           ...user,
           coins: user!.coins - amount,
         })

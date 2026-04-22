@@ -112,7 +112,7 @@ export default (bot: Bot) => {
       const amount = Number(_amount);
 
       const userState = await kv
-        .get<UserState>(getUserKey(forUserId))
+        .get<UserState>(getUserKey(ctx.chat.id, forUserId))
         .then(
           (state) =>
             state.value ??
@@ -128,7 +128,7 @@ export default (bot: Bot) => {
         coins: userState.coins + amount,
       };
 
-      await kv.set(getUserKey(forUserId), nextUserState);
+      await kv.set(getUserKey(ctx.chat.id, forUserId), nextUserState);
 
       await ctx.reply(
         `Баланс юзера ${userState.displayName} (${forUserId}) \n\
@@ -152,7 +152,7 @@ ${userState.coins}${amount >= 0 ? `+${amount}` : amount} -> ${nextUserState.coin
     } else if (action === "getUser") {
       const forUserId = Number(args[0]);
 
-      const userData = await kv.get<UserState>(getUserKey(forUserId));
+      const userData = await kv.get<UserState>(getUserKey(ctx.chat.id, forUserId));
 
       await ctx.reply(JSON.stringify(userData, null, 2), {
         reply_parameters: {
@@ -230,7 +230,7 @@ ${userState.coins}${amount >= 0 ? `+${amount}` : amount} -> ${nextUserState.coin
   });
 
   bot.command("top", async (ctx) => {
-    const users = kv.list<UserState>({ prefix: [CURRENT_KEY] });
+    const users = kv.list<UserState>({ prefix: [CURRENT_KEY, ctx.chat.id.toString()] });
 
     let limit = 15;
 
@@ -261,7 +261,7 @@ ${userState.coins}${amount >= 0 ? `+${amount}` : amount} -> ${nextUserState.coin
       usersTop.push({
         ...user.value,
         displayName: renames[user.value.displayName] || user.value.displayName,
-        id: user.key[1].toString(),
+        id: user.key[2]?.toString() || user.key[1].toString(), // Support migrated and new schemas
       });
     }
 

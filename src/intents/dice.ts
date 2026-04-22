@@ -48,7 +48,7 @@ export default (bot: Bot) =>
         return;
       }
       const userState = await kv
-        .get<UserState>(getUserKey(userId))
+        .get<UserState>(getUserKey(ctx.chat.id, userId))
         .then(
           (state) =>
             state.value ??
@@ -146,7 +146,7 @@ export default (bot: Bot) =>
         extraAttempts: isCurrentDay ? userState.extraAttempts : 0,
       };
 
-      await kv.set(getUserKey(userId), nextUserState);
+      await kv.set(getUserKey(ctx.chat.id, userId), nextUserState);
 
       const isNotPrivateChat = ctx.chat.type !== "private";
 

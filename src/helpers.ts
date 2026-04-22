@@ -15,7 +15,7 @@ export const initUserState = (displayName: string): UserState => ({
   extraAttempts: 0,
 });
 
-export const getUserKey = (id: number) => [CURRENT_KEY, id.toString()];
+export const getUserKey = (chatId: number, id: number) => [CURRENT_KEY, chatId.toString(), id.toString()];
 
 export const STICKERS = ["bar", "cherry", "lemon", "seven"] as const;
 export const STAKE_PRICE = [1, 1, 2, 3];
@@ -93,10 +93,11 @@ export const stripFirst = (str: string) => {
 
 export const getUserStateSafe = async (ctx: CommandContext<Context>) => {
   const id = ctx.from?.id;
-  if (!id) return;
+  const chatId = ctx.chat?.id;
+  if (!id || !chatId) return;
 
   let initialized = true;
-  const user = await kv.get<UserState>(getUserKey(id)).then((state) => {
+  const user = await kv.get<UserState>(getUserKey(chatId, id)).then((state) => {
     initialized = false;
     return (
       state.value ??
@@ -107,7 +108,7 @@ export const getUserStateSafe = async (ctx: CommandContext<Context>) => {
   });
 
   if (!initialized) {
-    await kv.set(getUserKey(id), user);
+    await kv.set(getUserKey(chatId, id), user);
   }
 
   return user;

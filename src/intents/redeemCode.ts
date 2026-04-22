@@ -126,9 +126,15 @@ export default (bot: Bot) => {
         return;
       }
 
+      if (!code.chatId) {
+        return await ctx.reply("Этот код сгенерирован в неизвестном чате 🧐");
+      }
+
+      const issueChatId = code.chatId;
+
       const userState = await conversation.external(() =>
         kv
-          .get<UserState>(getUserKey(userId))
+          .get<UserState>(getUserKey(issueChatId, userId))
           .then((state) => state.value ?? undefined),
       );
 
@@ -148,6 +154,11 @@ export default (bot: Bot) => {
         captcha = await conversation.external(() =>
           createCaptcha(codeText, CAPTCHA_ITEMS),
         );
+
+        if (!captcha) {
+          captchaAttempts++;
+          continue;
+        }
 
         const captchaText = `${captchaAttempts > 0 ? `Увы, неверно, у Вас осталось ${plural(limit - captchaAttempts, ["попытка", "попытки", "попыток"], true)}` : ""}
 <b>${captcha.pattern}</b>\nВыбери снизу самый подходящий смайлик`;
@@ -194,7 +205,7 @@ export default (bot: Bot) => {
 
         const cb = await conversation.waitFor("callback_query:data");
 
-        if (cb.callbackQuery.data === captcha.targetId.toString()) {
+        if (captcha && cb.callbackQuery.data === captcha.targetId.toString()) {
           captchaPassed = true;
         } else {
           captchaAttempts++;
@@ -272,7 +283,7 @@ export default (bot: Bot) => {
         kv
           .atomic()
           .delete(getCodeKey(codeText))
-          .set(getUserKey(userId), nextUserState)
+          .set(getUserKey(issueChatId, userId), nextUserState)
           .commit(),
       );
 
@@ -324,7 +335,7 @@ export default (bot: Bot) => {
 
   composer.use(
     conversations({
-      onExit(id, ctx) {
+      onExit(id: string, ctx: Context) {
         ctx.reply("Вы отвечали слишком долго, используйте /redeem снова");
       },
     }),

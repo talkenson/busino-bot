@@ -147,9 +147,9 @@ export const drawHorses = (series: number[][]) => {
 if (import.meta.main) {
   console.log("draw");
   const { buffers, height, width } = drawHorses(createSpeeds(4, 0));
-  await Bun.write(Bun.file(`last.png`), buffers[buffers.length - 1], {
+  await Bun.write(`last.png`, new Uint8Array(buffers[buffers.length - 1]), {
     createPath: true,
   });
   const gifBuffer = await renderFramesToGIF(buffers, { height, width });
-  await Bun.write(Bun.file("file.gif"), gifBuffer, { createPath: true });
+  await Bun.write("file.gif", new Uint8Array(gifBuffer), { createPath: true });
 }
