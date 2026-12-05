@@ -10,13 +10,17 @@ import chat from "./src/intents/chat.ts";
 import runnables from "./src/intents/runnables.ts";
 import registerChatMigration from "./src/chatMigration.ts";
 import { startHorseScheduler } from "./src/horseSchedule.ts";
+import blitz, { startBlitzScheduler } from "./src/intents/blitz.ts";
+import registerBlitzGroups from "./src/blitzGroups.ts";
 
 // init
 registerChatMigration(bot);
+registerBlitzGroups(bot);
 runnables(bot);
 chat(bot);
 channel(bot);
 dice(bot);
+blitz(bot);
 redeemCode(bot);
 horses(bot);
 // init end
@@ -27,9 +31,12 @@ bot.errorHandler = (error) => {
 
 logStart();
 
-const startSchedule = () => startHorseScheduler(bot, async (chatId, race) => {
-  await runHorseRace(bot, chatId, race);
-});
+const startSchedule = () => {
+  startHorseScheduler(bot, async (chatId, race) => {
+    await runHorseRace(bot, chatId, race);
+  });
+  startBlitzScheduler(bot);
+};
 
 if (IS_PRODUCTION) {
   console.log("Listening on WebHook...");
@@ -53,7 +60,7 @@ if (IS_PRODUCTION) {
   });
   void bot.init()
     .then(startSchedule)
-    .catch((error) => console.error("Could not start horse scheduler", error));
+    .catch((error) => console.error("Could not start game schedulers", error));
 } else {
   bot.start({ onStart: startSchedule });
 }

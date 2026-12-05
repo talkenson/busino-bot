@@ -55,6 +55,7 @@ const hasScopedData = async (chatId: number) => {
   const prefixes: KvKey[] = [
     [CURRENT_KEY, id],
     [`${CURRENT_KEY}-intent-horse`, id],
+    [`${CURRENT_KEY}-blitz-chat`, id],
   ];
   for (const prefix of prefixes) {
     for await (const _entry of kv.list({ prefix }, { limit: 1 })) return true;
