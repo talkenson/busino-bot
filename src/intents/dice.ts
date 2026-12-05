@@ -86,11 +86,14 @@ const playSlots = async (
 export default (bot: Bot) =>
   bot.on(":dice", async (ctx) => {
     if (ctx.update.message?.dice.emoji === CASINO_DICE) {
+      const { dice, forward_origin, is_automatic_forward } = ctx.update.message;
+      if (forward_origin || is_automatic_forward) return;
+
       if (!ctx.chat || !isGameChatType(ctx.chat.type)) {
         return;
       }
 
-      const { value } = ctx.update.message.dice;
+      const { value } = dice;
 
       // https://core.telegram.org/api/dice
       const values = [0, 2, 4].map((shift) => ((value - 1) >> shift) & 0b11);
@@ -99,14 +102,6 @@ export default (bot: Bot) =>
 
       if (!userId) return;
 
-      const isForwarded = Boolean(ctx.update.message?.forward_origin);
-
-      if (isForwarded) {
-        await ctx.reply(locales.doNotCheat(), {
-          reply_to_message_id: ctx.update.message?.message_id,
-        });
-        return;
-      }
       const spin = await playSlots(
         ctx.chat.id,
         userId,

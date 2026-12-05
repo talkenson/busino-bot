@@ -1,4 +1,6 @@
-import type { KvKey } from "@deno/kv";
+import type { AtomicCheck, KvEntry, KvKey } from "@deno/kv";
+import { DateTime } from "luxon";
+import { CURRENT_KEY } from "../constants.ts";
 import { kv } from "./kv.ts";
 import {
   getHorseKey,
@@ -33,6 +35,7 @@ export type RunningRace = {
   status: "running";
   id: string;
   winner: number;
+  scheduledDay?: string;
   settlement?: Settlement;
 };
 export type HorseRace = { status: "open" } | RunningRace;
@@ -41,6 +44,151 @@ export type HorsePayout = { to: number; amount: number };
 
 const getPayoutPrefix = (chatId: number, raceId: string) =>
   [...getHorseKey(chatId, "payout"), raceId] as const;
+
+const activeHorsePoolPrefix = [`${CURRENT_KEY}-horse-active`] as const;
+const activePoolBackfillKey = [
+  `${CURRENT_KEY}-settings`,
+  "horse-active-backfill",
+] as const;
+
+export const getActiveHorsePoolKey = (canonicalChatId: number) =>
+  [...activeHorsePoolPrefix, canonicalChatId.toString()] as const;
+
+export const listActiveHorseChats = async (): Promise<number[]> => {
+  const chats: number[] = [];
+  for await (const entry of kv.list<boolean>({
+    prefix: activeHorsePoolPrefix,
+  })) {
+    const chatId = Number(entry.key[1]);
+    if (entry.value && Number.isSafeInteger(chatId) && chatId < 0) {
+      chats.push(chatId);
+    }
+  }
+  return chats;
+};
+
+export const backfillActiveHorsePools = async (): Promise<void> => {
+  const completed = await kv.get<boolean>(activePoolBackfillKey);
+  if (completed.value) return;
+
+  const indexedChats = new Set<number>();
+  for await (const entry of kv.list<HorseBet>({
+    prefix: [`${CURRENT_KEY}-intent-horse`],
+  })) {
+    if (entry.key[2] !== "bet") continue;
+    const physicalChatId = Number(entry.key[1]);
+    if (!Number.isSafeInteger(physicalChatId) || physicalChatId >= 0) continue;
+
+    const scope = await getGameChatScope(physicalChatId);
+    if (indexedChats.has(scope.chatId)) continue;
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const currentScope = await getGameChatScope(physicalChatId);
+      const indexKey = getActiveHorsePoolKey(currentScope.chatId);
+      const [index, race, bet] = await kv.getMany<
+        [boolean, HorseRace, HorseBet]
+      >([indexKey, getHorseKey(currentScope.chatId, "race"), entry.key]);
+      if (index.value) {
+        indexedChats.add(currentScope.chatId);
+        break;
+      }
+      if (!bet.value) break;
+
+      // Reject a bet that was paid or a pool that finished while its active
+      // marker was being rebuilt.
+      const result = await kv
+        .atomic()
+        .check(index, race, bet, ...currentScope.checks)
+        .set(indexKey, true)
+        .commit();
+      if (result.ok) {
+        indexedChats.add(currentScope.chatId);
+        break;
+      }
+      if (attempt === 4) {
+        throw new Error("Не удалось обновить список групп со ставками.");
+      }
+    }
+  }
+  await kv.atomic().check(completed).set(activePoolBackfillKey, true).commit();
+};
+
+export const getPendingScheduledHorseRace = async (
+  canonicalChatId: number,
+): Promise<RunningRace | null> => {
+  const { chatId } = await getGameChatScope(canonicalChatId);
+  const { value } = await kv.get<HorseRace>(getHorseKey(chatId, "race"));
+  return value?.status === "running" && value.scheduledDay ? value : null;
+};
+
+export const startScheduledHorseRace = async (
+  physicalChatId: number,
+  date: string,
+  scheduleCheck?: AtomicCheck,
+): Promise<RunningRace | null> => {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !DateTime.fromISO(date).isValid) {
+    throw new Error("Invalid scheduled horse race date");
+  }
+
+  let firstRaceVersion: string | null | undefined;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const scope = await getGameChatScope(physicalChatId);
+    const key = getHorseKey(scope.chatId, "race");
+    const receiptKey = [
+      ...getHorseKey(scope.chatId, "scheduled"),
+      date,
+    ] as const;
+    const [entry, receipt] = await kv.getMany<[HorseRace, RunReceipt]>([
+      key,
+      receiptKey,
+    ]);
+    const running = entry.value?.status === "running" ? entry.value : null;
+    if (receipt.value) {
+      return running?.id === receipt.value.raceId &&
+        running.scheduledDay === date
+        ? running
+        : null;
+    }
+    if (running) return null;
+    if (
+      firstRaceVersion !== undefined &&
+      firstRaceVersion !== entry.versionstamp
+    )
+      return null;
+    firstRaceVersion = entry.versionstamp;
+
+    let firstBet: KvEntry<HorseBet> | undefined;
+    for await (const bet of kv.list<HorseBet>(
+      { prefix: getHorseKey(scope.chatId, "bet") },
+      { limit: 1 },
+    )) {
+      firstBet = bet;
+      break;
+    }
+    // An empty pool does not consume that day's scheduled launch.
+    if (!firstBet) return null;
+
+    const race: RunningRace = {
+      status: "running",
+      id: crypto.randomUUID(),
+      winner: genPlaces(HORSE_COUNT),
+      scheduledDay: date,
+    };
+    const transaction = kv
+      .atomic()
+      .check(entry, receipt, firstBet, ...scope.checks);
+    if (scheduleCheck) transaction.check(scheduleCheck);
+    const result = await transaction
+      .set(key, race)
+      .set(receiptKey, {
+        kind: "horse_run",
+        raceId: race.id,
+      } satisfies RunReceipt)
+      .set(getActiveHorsePoolKey(scope.chatId), true)
+      .commit();
+    if (result.ok) return race;
+  }
+  return null;
+};
 
 export const getHorsePool = async (physicalChatId: number) => {
   const { chatId } = await getGameChatScope(physicalChatId);
@@ -285,6 +433,7 @@ export const settleHorseRace = async (
       .check(entry, ...currentScope.checks)
       .set(getHorseKey(currentScope.chatId, "latest-result"), result)
       .set(key, { status: "open" } satisfies HorseRace)
+      .delete(getActiveHorsePoolKey(currentScope.chatId))
       .sum(
         getCasinoHorseRevenueKey(currentScope.chatId),
         BigInt(settlement.bank - settlement.paid),

@@ -24,13 +24,21 @@ import { getUpdateReceiptKey } from "../updateReceipt.ts";
 import { createSeededRandom } from "../rng.ts";
 import {
   getHorsePool,
+  getActiveHorsePoolKey,
   startHorseRace,
   settleHorseRace,
   HORSE_COUNT,
   type HorseBet,
   type HorseRace,
   type HorseResult,
+  type RunningRace,
 } from "../horseSettlement.ts";
+import {
+  formatHorseSchedule,
+  getHorseSchedule,
+  parseHorseTime,
+  setHorseSchedule,
+} from "../horseSchedule.ts";
 
 export { createHorsesKey };
 
@@ -48,78 +56,90 @@ const resultCaption = ({
     .filter(Boolean)
     .join("\n");
 
+export const runHorseRace = async (
+  bot: Bot,
+  physicalChatId: number,
+  race: RunningRace,
+  replyTo?: number,
+) => {
+  const { winner } = race;
+  const seed = Number.parseInt(race.id.slice(0, 8), 16);
+  const { buffers, height, width } = drawHorses(
+    createSpeeds(HORSE_COUNT, winner, createSeededRandom(seed)),
+  );
+  const settled = await settleHorseRace(
+    physicalChatId,
+    race.id,
+    Uint8Array.from(buffers.at(-1)!),
+  );
+  if (settled === null) return false;
+
+  const { payouts: txs, result } = settled;
+  const resultLines =
+    txs.length > 0
+      ? [
+          resultCaption({ winner }),
+          "<b>Поздравляем победителей!</b>",
+          ...txs.map(
+            (tx, index) =>
+              `<a href="tg://user?id=${tx.to}">Победитель ${index + 1}</a> — <b>+${tx.amount}</b>`,
+          ),
+        ]
+      : [resultCaption(result)];
+  const announceResult = async () => {
+    try {
+      let message = "";
+      for (const line of resultLines) {
+        if (message.length + line.length + 1 > 4096) {
+          await bot.api.sendMessage(physicalChatId, message, { parse_mode: "HTML" });
+          message = "";
+        }
+        message += message ? `\n${line}` : line;
+      }
+      if (message) {
+        await bot.api.sendMessage(physicalChatId, message, { parse_mode: "HTML" });
+      }
+    } catch (error) {
+      console.error("Could not announce horse race result", error);
+    }
+  };
+  try {
+    const gifBuffer = await renderFramesToGIF(buffers, { height, width });
+    await bot.api.sendAnimation(
+      physicalChatId,
+      new InputFile(gifBuffer, "horses.gif"),
+      replyTo === undefined
+        ? { caption: "🏁 Ежедневные скачки" }
+        : { reply_parameters: { message_id: replyTo } },
+    );
+    setTimeout(announceResult, getRaceAnimationDuration(buffers.length));
+  } catch (error) {
+    console.error("Could not send horse race animation", error);
+    await announceResult();
+  }
+  return true;
+};
+
 export default (bot: Bot) => {
   bot.command("horserun", async (ctx) => {
     const userId = ctx.from?.id;
     if (!userId || !ctx.chat) return;
-    if (!isGameChatType(ctx.chat.type) || ctx.chat.type === "private") {
-      return;
-    }
+    if (!isGameChatType(ctx.chat.type) || ctx.chat.type === "private") return;
     if (!ADMINS.includes(userId.toString())) return;
 
-    const physicalChatId = ctx.chat.id;
-    const race = await startHorseRace(
-      physicalChatId,
-      ctx.me.id,
-      ctx.update.update_id,
-    );
+    const race = await startHorseRace(ctx.chat.id, ctx.me.id, ctx.update.update_id);
     if (!race) {
       return await ctx.reply("Забег уже запустили другой командой.");
     }
 
     await ctx
       .reply("Ставки закрыты. Скачки начались!", {
-        reply_to_message_id: ctx.update.message?.message_id,
+        reply_to_message_id: ctx.message?.message_id,
       })
       .catch((error) => console.error("Could not announce horse race", error));
-
-    const { winner } = race;
-    const seed = Number.parseInt(race.id.slice(0, 8), 16);
-
-    const { buffers, height, width } = drawHorses(
-      createSpeeds(HORSE_COUNT, winner, createSeededRandom(seed)),
-    );
-    const settled = await settleHorseRace(
-      physicalChatId,
-      race.id,
-      Uint8Array.from(buffers.at(-1)!),
-    );
-    if (settled === null) {
-      return await ctx.reply(
-        "Эти ставки уже рассчитаны другим запуском скачек.",
-      );
+    if (!(await runHorseRace(bot, ctx.chat.id, race, ctx.message?.message_id))) {
+      return await ctx.reply("Эти ставки уже рассчитаны другим запуском скачек.");
     }
-
-    const { payouts: txs, result } = settled;
-    const gifBuffer = await renderFramesToGIF(buffers, { height, width });
-    await ctx.replyWithAnimation(new InputFile(gifBuffer, "horses.gif"));
-
-    const resultLines =
-      txs.length > 0
-        ? [
-            resultCaption({ winner }),
-            "<b>Поздравляем победителей!</b>",
-            ...txs.map(
-              (tx, index) =>
-                `<a href="tg://user?id=${tx.to}">Победитель ${index + 1}</a> — <b>+${tx.amount}</b>`,
-            ),
-          ]
-        : [resultCaption(result)];
-    setTimeout(async () => {
-      try {
-        let message = "";
-        for (const line of resultLines) {
-          if (message.length + line.length + 1 > 4096) {
-            await ctx.reply(message, { parse_mode: "HTML" });
-            message = "";
-          }
-          message += message ? `\n${line}` : line;
-        }
-        if (message) await ctx.reply(message, { parse_mode: "HTML" });
-      } catch (error) {
-        console.error("Could not announce horse race result", error);
-      }
-    }, getRaceAnimationDuration(buffers.length));
   });
 
   bot.command("horse", async (ctx) => {
@@ -228,6 +248,7 @@ export default (bot: Bot) => {
             amount,
             horseId: horseId - 1,
           } satisfies HorseBet)
+          .set(getActiveHorsePoolKey(scope.chatId), true)
           .set(userKey, {
             ...user,
             displayName:
@@ -277,14 +298,18 @@ export default (bot: Bot) => {
         });
       }
     } else if (action === "info") {
-      const { stakeCount, bank, ks, running } =
-        await getHorsePool(physicalChatId);
+      const { chatId } = await getGameChatScope(physicalChatId);
+      const [{ stakeCount, bank, ks, running }, { minutes }] = await Promise.all([
+        getHorsePool(physicalChatId),
+        getHorseSchedule(chatId),
+      ]);
 
       return await ctx.reply(
         [
           running
             ? "<b>Забег начался. Ставки закрыты.</b>"
             : "<b>Приём ставок открыт.</b>",
+          `Ежедневный старт — ${formatHorseSchedule(minutes)}.`,
           locales.stakesCreated(stakeCount),
           bank > 0 && `Банк — ${bank} монет.`,
           bank > 0 && locales.koefs(ks),
@@ -296,6 +321,22 @@ export default (bot: Bot) => {
           parse_mode: "HTML",
         },
       );
+    } else if (action === "time") {
+      if (_horseId !== undefined) {
+        if (!ADMINS.includes(ctx.from.id.toString())) {
+          return await ctx.reply("Время скачек может изменить админ бота.");
+        }
+        const minutes = _horseId === "reset" ? null : parseHorseTime(_horseId);
+        if (minutes === undefined || _amount !== undefined) {
+          return await ctx.reply("/horse time HH:MM (UTC+7) или /horse time reset");
+        }
+        const receiptKey = getUpdateReceiptKey(ctx.me.id, ctx.update.update_id);
+        if (!(await setHorseSchedule(physicalChatId, minutes, receiptKey))) return;
+      }
+
+      const { chatId } = await getGameChatScope(physicalChatId);
+      const { minutes } = await getHorseSchedule(chatId);
+      return await ctx.reply(`Ежедневные скачки в этой группе — ${formatHorseSchedule(minutes)}.`);
     } else if (action === "help") {
       return await ctx.reply(locales.horsesHelp(), {
         reply_to_message_id: ctx.update.message?.message_id,
@@ -303,7 +344,7 @@ export default (bot: Bot) => {
       });
     } else {
       return await ctx.reply(
-        `Неизвестное действие ${action}\nМожно: bet, result, info`,
+        `Неизвестное действие ${action}\nМожно: bet, result, info, time`,
         {
           reply_to_message_id: ctx.update.message?.message_id,
         },

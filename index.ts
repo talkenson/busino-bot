@@ -4,11 +4,12 @@ import { logStart } from "./src/general.ts";
 import { bot } from "./src/bot.ts";
 import dice from "./src/intents/dice.ts";
 import redeemCode from "./src/intents/redeemCode.ts";
-import horses from "./src/intents/horses.ts";
+import horses, { runHorseRace } from "./src/intents/horses.ts";
 import channel from "./src/intents/channel.ts";
 import chat from "./src/intents/chat.ts";
 import runnables from "./src/intents/runnables.ts";
 import registerChatMigration from "./src/chatMigration.ts";
+import { startHorseScheduler } from "./src/horseSchedule.ts";
 
 // init
 registerChatMigration(bot);
@@ -25,6 +26,10 @@ bot.errorHandler = (error) => {
 };
 
 logStart();
+
+const startSchedule = () => startHorseScheduler(bot, async (chatId, race) => {
+  await runHorseRace(bot, chatId, race);
+});
 
 if (IS_PRODUCTION) {
   console.log("Listening on WebHook...");
@@ -46,6 +51,9 @@ if (IS_PRODUCTION) {
       return new Response();
     },
   });
+  void bot.init()
+    .then(startSchedule)
+    .catch((error) => console.error("Could not start horse scheduler", error));
 } else {
-  bot.start();
+  bot.start({ onStart: startSchedule });
 }
