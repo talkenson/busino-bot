@@ -22,6 +22,7 @@ import { settleInactivity } from "../bankTax.ts";
 import { getGameChatScope } from "../chatMigration.ts";
 import { getUpdateReceiptKey } from "../updateReceipt.ts";
 import { createSeededRandom } from "../rng.ts";
+import { setHorseResultPublishDelay } from "../horseResultOutbox.ts";
 import {
   getHorsePool,
   getActiveHorsePoolKey,
@@ -74,35 +75,7 @@ export const runHorseRace = async (
   );
   if (settled === null) return false;
 
-  const { payouts: txs, result } = settled;
-  const resultLines =
-    txs.length > 0
-      ? [
-          resultCaption({ winner }),
-          "<b>Поздравляем победителей!</b>",
-          ...txs.map(
-            (tx, index) =>
-              `<a href="tg://user?id=${tx.to}">Победитель ${index + 1}</a> — <b>+${tx.amount}</b>`,
-          ),
-        ]
-      : [resultCaption(result)];
-  const announceResult = async () => {
-    try {
-      let message = "";
-      for (const line of resultLines) {
-        if (message.length + line.length + 1 > 4096) {
-          await bot.api.sendMessage(physicalChatId, message, { parse_mode: "HTML" });
-          message = "";
-        }
-        message += message ? `\n${line}` : line;
-      }
-      if (message) {
-        await bot.api.sendMessage(physicalChatId, message, { parse_mode: "HTML" });
-      }
-    } catch (error) {
-      console.error("Could not announce horse race result", error);
-    }
-  };
+  let resultDelay = 0;
   try {
     const gifBuffer = await renderFramesToGIF(buffers, { height, width });
     await bot.api.sendAnimation(
@@ -112,11 +85,12 @@ export const runHorseRace = async (
         ? { caption: "🏁 Ежедневные скачки" }
         : { reply_parameters: { message_id: replyTo } },
     );
-    setTimeout(announceResult, getRaceAnimationDuration(buffers.length));
+    resultDelay = getRaceAnimationDuration(buffers.length);
   } catch (error) {
     console.error("Could not send horse race animation", error);
-    await announceResult();
   }
+  await setHorseResultPublishDelay(physicalChatId, race.id, resultDelay)
+    .catch((error) => console.error("Could not update horse result publication time", error));
   return true;
 };
 

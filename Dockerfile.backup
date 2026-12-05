@@ -1,0 +1,10 @@
+FROM debian:bookworm-slim
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends sqlite3 util-linux \
+    && find /var/lib/apt/lists -type f -delete
+
+COPY --chmod=755 scripts/backup-sqlite.sh /usr/local/bin/backup-sqlite
+
+ENTRYPOINT ["/usr/local/bin/backup-sqlite"]
+CMD ["loop"]

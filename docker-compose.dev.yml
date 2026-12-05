@@ -2,10 +2,8 @@ services:
   denokv:
     image: ghcr.io/denoland/denokv
     ports:
-      - "4512:4512"
+      - "127.0.0.1:4512:4512"
     volumes:
       - ./data:/data
-    command: --sqlite-path /data/denokv.sqlite serve --access-token ${DENOKV_ACCESS_TOKEN}
-    env_file:
-      - .env
+    command: ["--sqlite-path", "/data/denokv.sqlite", "serve", "--access-token", "${DENOKV_ACCESS_TOKEN:?Set DENOKV_ACCESS_TOKEN in .env}"]
     init: true

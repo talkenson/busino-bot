@@ -10,8 +10,11 @@ import chat from "./src/intents/chat.ts";
 import runnables from "./src/intents/runnables.ts";
 import registerChatMigration from "./src/chatMigration.ts";
 import { startHorseScheduler } from "./src/horseSchedule.ts";
+import { startHorseResultPublisher } from "./src/horseResultOutbox.ts";
 import blitz, { startBlitzScheduler } from "./src/intents/blitz.ts";
 import registerBlitzGroups from "./src/blitzGroups.ts";
+import { kv } from "./src/kv.ts";
+import { createHealthCheck } from "./src/health.ts";
 
 // init
 registerChatMigration(bot);
@@ -31,36 +34,52 @@ bot.errorHandler = (error) => {
 
 logStart();
 
+let ready = false;
 const startSchedule = () => {
   startHorseScheduler(bot, async (chatId, race) => {
     await runHorseRace(bot, chatId, race);
   });
+  startHorseResultPublisher(bot);
   startBlitzScheduler(bot);
+  ready = true;
 };
 
-if (IS_PRODUCTION) {
-  console.log("Listening on WebHook...");
-  const handleUpdate = webhookCallback(bot, "bun");
-
+const healthPort = Bun.env.HEALTH_PORT === undefined
+  ? undefined
+  : Number(Bun.env.HEALTH_PORT);
+if (healthPort !== undefined &&
+    (!Number.isInteger(healthPort) || healthPort < 1 || healthPort > 65535)
+) {
+  throw new Error("HEALTH_PORT must be a valid TCP port");
+}
+const handleUpdate = IS_PRODUCTION ? webhookCallback(bot, "bun") : undefined;
+if (IS_PRODUCTION || healthPort !== undefined) {
+  const checkHealth = createHealthCheck(() => ready, () => kv.get(["health-probe"]));
   Bun.serve({
+    port: healthPort,
     async fetch(req) {
-      if (req.method === "POST") {
-        const url = new URL(req.url);
-        if (url.pathname.slice(1) === bot.token) {
-          try {
-            return await handleUpdate(req);
-          } catch (err) {
-            console.error(err);
-            return new Response(null, { status: 500 });
-          }
+      const { pathname } = new URL(req.url);
+      if (req.method === "GET" && pathname === "/healthz") {
+        return await checkHealth();
+      }
+      if (handleUpdate && req.method === "POST" && pathname.slice(1) === bot.token) {
+        try {
+          return await handleUpdate(req);
+        } catch (err) {
+          console.error(err);
+          return new Response(null, { status: 500 });
         }
       }
       return new Response();
     },
   });
-  void bot.init()
-    .then(startSchedule)
-    .catch((error) => console.error("Could not start game schedulers", error));
-} else {
-  bot.start({ onStart: startSchedule });
 }
+
+const start = IS_PRODUCTION
+  ? bot.init().then(startSchedule)
+  : bot.start({ onStart: startSchedule });
+void start.catch((error) => {
+  ready = false;
+  console.error("Could not start bot", error);
+  process.exit(1);
+});

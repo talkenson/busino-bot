@@ -13,6 +13,10 @@ import { getGameChatScope } from "./chatMigration.ts";
 import { getUpdateReceiptKey } from "./updateReceipt.ts";
 import { genPlaces, getKs, type Koefs } from "./generators/horse_sequence.ts";
 import type { UserState } from "./types.ts";
+import {
+  createHorseResultOutbox,
+  getHorseResultOutboxKey,
+} from "./horseResultOutbox.ts";
 
 export const HORSE_COUNT = 4;
 
@@ -432,6 +436,14 @@ export const settleHorseRace = async (
       .atomic()
       .check(entry, ...currentScope.checks)
       .set(getHorseKey(currentScope.chatId, "latest-result"), result)
+      .set(
+        getHorseResultOutboxKey(currentScope.chatId, raceId),
+        createHorseResultOutbox(
+          entry.value.winner,
+          settlement.bank,
+          settlement.paid,
+        ),
+      )
       .set(key, { status: "open" } satisfies HorseRace)
       .delete(getActiveHorsePoolKey(currentScope.chatId))
       .sum(

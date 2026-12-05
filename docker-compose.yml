@@ -3,29 +3,56 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+    platform: linux/amd64
     depends_on:
       - denokv
     env_file:
       - .env
     environment:
-      - DENOKV_HOST=http://denokv:4512
+      DENOKV_HOST: http://denokv:4512
+      DENOKV_ACCESS_TOKEN: "${DENOKV_ACCESS_TOKEN:?Set DENOKV_ACCESS_TOKEN in .env}"
+      HEALTH_PORT: "3000"
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
+    healthcheck:
+      test:
+        - CMD
+        - bun
+        - -e
+        - "try { const response = await fetch('http://127.0.0.1:3000/healthz', { signal: AbortSignal.timeout(2000) }); process.exit(response.ok ? 0 : 1); } catch { process.exit(1); }"
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 30s
+    restart: unless-stopped
     networks:
       - kv_net
 
   denokv:
     image: ghcr.io/denoland/denokv
-    ports:
-      - "4512:4512"
     volumes:
       - ./data:/data
-    command: --sqlite-path /data/denokv.sqlite serve --access-token ${DENOKV_ACCESS_TOKEN}
-    env_file:
-      - .env
+    command: ["--sqlite-path", "/data/denokv.sqlite", "serve", "--access-token", "${DENOKV_ACCESS_TOKEN:?Set DENOKV_ACCESS_TOKEN in .env}"]
     init: true
+    restart: unless-stopped
     networks:
       - kv_net
+
+  backup:
+    build:
+      context: .
+      dockerfile: Dockerfile.backup
+    depends_on:
+      - denokv
+    network_mode: none
+    volumes:
+      - ./data:/data:ro
+      - ./backups:/backups
+    environment:
+      BACKUP_INTERVAL_SECONDS: "${BACKUP_INTERVAL_SECONDS:-86400}"
+      BACKUP_KEEP: "${BACKUP_KEEP:-14}"
+    init: true
+    restart: unless-stopped
 
 networks:
   kv_net:
