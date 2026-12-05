@@ -9,11 +9,11 @@ const formatGameTime = (timestamp: number) =>
 
 export const locales = {
   horsesHelp() {
-    return "Иногда мы проводим скачки лошадей, и на них естественно можно поставить!\n\
-Соответственно, вот команды которые тебе помогут:\n\n\
-/horse bet <i>номер-лошади</i> <i>сумма</i> - ставка на лошадь\n\
-/horse result - результат последнего забега, если он был сегодня\n\
-/horse info - информация о лошадях и ставках\n";
+    return "Ставки принимаются в общий банк группы до старта забега. Можно ставить на любую из четырёх лошадей и докладывать на неё снова. Коэффициенты меняются вместе с банком и фиксируются при старте.\n\
+/horse bet <i>номер-лошади</i> <i>сумма</i> — поставить на лошадь\n\
+/horse info — посмотреть банк и текущие коэффициенты\n\
+/horse result — результат последнего забега\n\n\
+Если выиграет лошадь, на которую никто не поставил, весь банк забирает казино.";
   },
 
   topPlayers() {
@@ -141,14 +141,14 @@ export const locales = {
       true,
     );
 
-    return `<b>На следующий забег стоит ${pluralizedCount}</b>`;
+    return `<b>В общем банке группы — ${pluralizedCount}</b>`;
   },
 
   koefs(ks: Record<number | string, number>) {
     const horseKs = Object.entries(ks).reduce((acc, [horseId, k]) => {
       const { safe, value } = getSafeNumber(k);
       acc += `Лошадь ${Number(horseId) + 1}: <i>${
-        safe ? `x${round(value, 3)}` : "N/A"
+        safe ? `x${round(value, 3)}` : "ставок пока нет"
       }</i>\n`;
       return acc;
     }, "");

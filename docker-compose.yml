@@ -8,7 +8,7 @@ services:
     env_file:
       - .env
     environment:
-      - DENO_KV_HOST=http://denokv:4512
+      - DENOKV_HOST=http://denokv:4512
     ports:
       - "3000:3000"
     networks:

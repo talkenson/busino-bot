@@ -1,4 +1,5 @@
 import { CURRENT_KEY } from "../constants.ts";
+import type { KvKey } from "@deno/kv";
 import { kv } from "./kv.ts";
 import {
   SLOT_WEEK_LIMIT,
@@ -55,22 +56,23 @@ export const getSlotQuotaPolicy = async () => {
   return { policy, hasOverride: settings.value !== null, checks: [settings, reset] };
 };
 
-export const resetAllSlotWeeks = async () => {
-  await kv.set(weekResetKey, true);
+const writeSetting = async (key: KvKey, value: unknown, receiptKey?: KvKey) => {
+  const operation = kv.atomic();
+  if (receiptKey) {
+    const receipt = await kv.get<boolean>(receiptKey);
+    if (receipt.value) return false;
+    operation.check(receipt).set(receiptKey, true);
+  }
+  if (value === null) operation.delete(key);
+  else operation.set(key, value);
+  return (await operation.commit()).ok;
 };
 
-export const setSlotQuotaPolicy = async (policy: QuotaSettings | null) => {
-  if (policy === null) {
-    await kv.delete(quotaPolicyKey);
-  } else {
-    await kv.set(quotaPolicyKey, policy);
-  }
-};
+export const resetAllSlotWeeks = (receiptKey?: KvKey) =>
+  writeSetting(weekResetKey, true, receiptKey);
 
-export const setSlotPrice = async (price: number | null) => {
-  if (price === null) {
-    await kv.delete(priceKey);
-  } else {
-    await kv.set(priceKey, price);
-  }
-};
+export const setSlotQuotaPolicy = (policy: QuotaSettings | null, receiptKey?: KvKey) =>
+  writeSetting(quotaPolicyKey, policy, receiptKey);
+
+export const setSlotPrice = (price: number | null, receiptKey?: KvKey) =>
+  writeSetting(priceKey, price, receiptKey);

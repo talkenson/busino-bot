@@ -17,22 +17,27 @@ import { linkFreespinCode } from "./redeemCode.ts";
 import { isGameChatType } from "../scopeUtils.ts";
 import { getSlotPrice, getSlotQuotaPolicy } from "../slotSettings.ts";
 import { claimSlotAttempt } from "../slotQuota.ts";
+import { getGameChatScope } from "../chatMigration.ts";
+import { getUpdateReceiptKey } from "../updateReceipt.ts";
 
 const playSlots = async (
   chatId: number,
   userId: number,
   displayName: string,
   values: number[],
+  receiptKey: ReturnType<typeof getUpdateReceiptKey>,
 ) => {
-  const key = getUserKey(chatId, userId);
   const { price: fixedLoss } = await getSlotPrice();
   const prize = getPrize(...getMaxFrequency(values));
 
   for (let attempt = 0; attempt < 5; attempt++) {
-    const [entry, { policy, checks }] = await Promise.all([
-      kv.get<UserState>(key),
+    const scope = await getGameChatScope(chatId);
+    const key = getUserKey(scope.chatId, userId);
+    const [[entry, receipt], { policy, checks }] = await Promise.all([
+      kv.getMany<[UserState, boolean]>([key, receiptKey]),
       getSlotQuotaPolicy(),
     ]);
+    if (receipt.value) return { status: "duplicate" } as const;
     const now = DateTime.now().toMillis();
     const currentDay = getDateFromMillis(now).startOf("day");
     const user = entry.value ?? initUserState(displayName, currentDay);
@@ -48,6 +53,9 @@ const playSlots = async (
 
     const nextUserState: UserState = {
       ...state,
+      displayName: state.displayName === `User ID: ${userId}`
+        ? displayName
+        : state.displayName,
       coins: state.coins + prize - fixedLoss,
       lastSpinDayUtc: currentDay.toMillis(),
       slotQuota: claim.quota,
@@ -55,8 +63,9 @@ const playSlots = async (
 
     const result = await kv
       .atomic()
-      .check(entry, ...checks)
+      .check(entry, receipt, ...scope.checks, ...checks)
       .set(key, nextUserState)
+      .set(receiptKey, true)
       .commit();
     if (result.ok) {
       return {
@@ -103,7 +112,9 @@ export default (bot: Bot) =>
         userId,
         ctx.from?.username || ctx.from?.first_name || `User ID: ${userId}`,
         values,
+        getUpdateReceiptKey(ctx.me.id, ctx.update.update_id),
       );
+      if (spin.status === "duplicate") return;
       if (spin.status === "limit") {
         await ctx.reply(locales.attemptsLimit(spin.limits), {
           reply_to_message_id: ctx.update.message?.message_id,

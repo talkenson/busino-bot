@@ -28,13 +28,16 @@ COPY . .
 
 # copy production dependencies and source code into final image
 FROM base AS release
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libexpat1 fontconfig fonts-dejavu-core \
+    && find /var/lib/apt/lists -type f -delete
 COPY --from=install /temp/prod/node_modules node_modules
 COPY --from=prerelease /usr/src/app/index.ts .
 COPY --from=prerelease /usr/src/app/constants.ts .
 COPY --from=prerelease /usr/src/app/src src
 COPY --from=prerelease /usr/src/app/package.json .
 
-ENV FILECONFIG_PATH=/etc/fonts
+ENV FONTCONFIG_PATH=/etc/fonts
 
 # run the app
 USER bun

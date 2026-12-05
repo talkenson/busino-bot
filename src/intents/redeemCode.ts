@@ -21,6 +21,8 @@ import { getLastSpinDayUtc, settleInactivity } from "../bankTax.ts";
 import { getRedeemJournalKey, type RedeemJournalEntry } from "../redeemJournal.ts";
 import { addSlotBonus, getSlotLimits, SLOT_WINDOW_HOURS } from "../slotQuota.ts";
 import { getSlotQuotaPolicy } from "../slotSettings.ts";
+import { getGameChatScope } from "../chatMigration.ts";
+import { getUpdateReceiptKey } from "../updateReceipt.ts";
 
 export type Code =
   | {
@@ -40,9 +42,10 @@ const hasPlayed = (user: UserState | null): user is UserState =>
 
 const claimFreespin = async (codeText: string, chatId: number, userId: number) => {
   const codeKey = getCodeKey(codeText);
-  const userKey = getUserKey(chatId, userId);
 
   for (let attempt = 0; attempt < 5; attempt++) {
+    const scope = await getGameChatScope(chatId);
+    const userKey = getUserKey(scope.chatId, userId);
     const [codeEntry, userEntry] = await kv.getMany<[Code, UserState]>([
       codeKey,
       userKey,
@@ -64,7 +67,7 @@ const claimFreespin = async (codeText: string, chatId: number, userId: number) =
     const currentDay = getDateFromMillis(redeemedAt).startOf("day");
     const { state } = settleInactivity(user, currentDay);
     const journalEntry: RedeemJournalEntry = {
-      chatId,
+      chatId: scope.chatId,
       issuerId: code.issuedBy,
       redeemerId: userId,
       issuedAt: code.issuedAt,
@@ -72,7 +75,7 @@ const claimFreespin = async (codeText: string, chatId: number, userId: number) =
     };
     const result = await kv
       .atomic()
-      .check(codeEntry, userEntry, ...checks)
+      .check(codeEntry, userEntry, ...scope.checks, ...checks)
       .delete(codeKey)
       .set(userKey, {
         ...state,
@@ -102,17 +105,12 @@ export default (bot: Bot) => {
       return await ctx.reply(target.message);
     }
 
-    const codeText = crypto.randomUUID();
-    const issueDate = Date.now();
-
-    await kv.set(getCodeKey(codeText), {
-      active: true,
-      issuedBy: userId,
-      issuedAt: issueDate,
-      chatId: target.targetChatId,
-    } as Code);
-
-    return await ctx.reply(codeText);
+    const codeText = await createFreespinCode(
+      userId,
+      target.targetChatId,
+      getUpdateReceiptKey(ctx.me.id, ctx.update.update_id),
+    );
+    if (codeText) return await ctx.reply(codeText);
   });
 
   async function redeemFlow(conversation: Conversation, ctx: Context) {
@@ -159,11 +157,10 @@ export default (bot: Bot) => {
 
       const issueChatId = code.chatId;
 
-      const userState = await conversation.external(() =>
-        kv
-          .get<UserState>(getUserKey(issueChatId, userId))
-          .then((state) => state.value),
-      );
+      const userState = await conversation.external(async () => {
+        const scope = await getGameChatScope(issueChatId);
+        return (await kv.get<UserState>(getUserKey(scope.chatId, userId))).value;
+      });
 
       if (!hasPlayed(userState)) {
         return await ctx.reply(
@@ -319,19 +316,27 @@ export default (bot: Bot) => {
   bot.use(composer);
 };
 
-export const createFreespinCode = async (userId: number, chatId: number) => {
+export const createFreespinCode = async (
+  userId: number,
+  chatId: number,
+  receiptKey?: ReturnType<typeof getUpdateReceiptKey>,
+) => {
   const codeText = crypto.randomUUID();
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const scope = await getGameChatScope(chatId);
+    const receipt = receiptKey && await kv.get<boolean>(receiptKey);
+    if (receipt?.value) return;
 
-  const issueDate = Date.now();
-
-  await kv.set(getCodeKey(codeText), {
-    active: true,
-    issuedBy: userId,
-    issuedAt: issueDate,
-    chatId,
-  } as Code);
-
-  return codeText;
+    const operation = kv.atomic().check(...scope.checks).set(getCodeKey(codeText), {
+      active: true,
+      issuedBy: userId,
+      issuedAt: Date.now(),
+      chatId,
+    } satisfies Code);
+    if (receipt) operation.check(receipt).set(receipt.key, true);
+    if ((await operation.commit()).ok) return codeText;
+  }
+  throw new Error("Не удалось создать код из-за одновременного изменения чата");
 };
 
 export const linkFreespinCode = async (

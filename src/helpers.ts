@@ -15,6 +15,7 @@ import { DateTime } from "luxon";
 import { getDateFromMillis, getDaysBetween } from "./dayMath.ts";
 import type { Bot, CommandContext, Context } from "grammy";
 import { kv } from "./kv.ts";
+import { getGameChatScope } from "./chatMigration.ts";
 
 export const initUserState = (
   displayName: string,
@@ -65,15 +66,23 @@ export const getUserStateSafe = async (ctx: CommandContext<Context>) => {
   const chatId = ctx.chat?.id;
   if (!id || !chatId) return;
 
-  const key = getUserKey(chatId, id);
-  const entry = await kv.get<UserState>(key);
-  if (entry.value) return entry.value;
+  const displayName = ctx.from?.username || ctx.from?.first_name || `User ID: ${id}`;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const scope = await getGameChatScope(chatId);
+    const key = getUserKey(scope.chatId, id);
+    const entry = await kv.get<UserState>(key);
+    if (entry.value && entry.value.displayName !== `User ID: ${id}`) {
+      return entry.value;
+    }
 
-  const user = initUserState(
-    ctx.from?.username || ctx.from?.first_name || `User ID: ${id}`,
-  );
-  const initialized = await kv.atomic().check(entry).set(key, user).commit();
-  return initialized.ok ? user : (await kv.get<UserState>(key)).value;
+    const user = entry.value ? { ...entry.value, displayName } : initUserState(displayName);
+    const result = await kv
+      .atomic()
+      .check(entry, ...scope.checks)
+      .set(key, user)
+      .commit();
+    if (result.ok) return user;
+  }
 };
 
 export const getCurrentDay = () => {

@@ -37,6 +37,8 @@ import {
 import { getSlotLimits, resetSlotQuota, SLOT_WINDOW_HOURS } from "../slotQuota.ts";
 import { getLastSpinDayUtc, settleInactivity } from "../bankTax.ts";
 import { formatRedeemAnalytics } from "../redeemJournal.ts";
+import { getGameChatScope } from "../chatMigration.ts";
+import { getUpdateReceiptKey } from "../updateReceipt.ts";
 
 export default (bot: Bot) => {
   bot.command("run", async (ctx) => {
@@ -55,6 +57,7 @@ export default (bot: Bot) => {
     }
 
     const [action, ...args] = stripFirst(ctx.message.text).split(/\s+/);
+    const receiptKey = getUpdateReceiptKey(ctx.me.id, ctx.update.update_id);
 
     if (action === "price") {
       const [input] = args;
@@ -62,13 +65,13 @@ export default (bot: Bot) => {
         return await ctx.reply("/run price <цена или reset>");
       }
       if (input === "reset") {
-        await setSlotPrice(null);
+        if (!(await setSlotPrice(null, receiptKey))) return;
       } else if (input !== undefined) {
         const price = parsePositiveInteger(input);
         if (price === undefined) {
           return await ctx.reply("Цена должна быть целым числом больше нуля.");
         }
-        await setSlotPrice(price);
+        if (!(await setSlotPrice(price, receiptKey))) return;
       }
 
       const { price, source } = await getSlotPrice();
@@ -77,7 +80,7 @@ export default (bot: Bot) => {
       );
     } else if (action === "limits") {
       if (args.length === 1 && args[0] === "reset") {
-        await setSlotQuotaPolicy(null);
+        if (!(await setSlotQuotaPolicy(null, receiptKey))) return;
       } else if (args.length > 0) {
         const [window, week] = args;
         const windowLimit = parsePositiveInteger(window);
@@ -85,7 +88,7 @@ export default (bot: Bot) => {
         if (args.length !== 2 || windowLimit === undefined || weekLimit === undefined) {
           return await ctx.reply("/run limits <круток за окно> <круток за неделю> или /run limits reset");
         }
-        await setSlotQuotaPolicy({ windowLimit, weekLimit });
+        if (!(await setSlotQuotaPolicy({ windowLimit, weekLimit }, receiptKey))) return;
       }
 
       const { policy, hasOverride } = await getSlotQuotaPolicy();
@@ -96,7 +99,7 @@ export default (bot: Bot) => {
     } else if (action === "resetweek") {
       if (args.length > 0) return await ctx.reply("/run resetweek");
 
-      await resetAllSlotWeeks();
+      if (!(await resetAllSlotWeeks(receiptKey))) return;
       return await ctx.reply(
         "Недельные квоты сброшены во всех группах сезона. У каждого игрока новая неделя начнётся со следующей крутки.",
       );
@@ -122,20 +125,23 @@ export default (bot: Bot) => {
       }
 
       const { targetChatId, forUserId } = target;
-      const key = getUserKey(targetChatId, forUserId);
       for (let attempt = 0; attempt < 5; attempt++) {
-        const [entry, { policy, checks }] = await Promise.all([
-          kv.get<UserState>(key),
+        const chatScope = await getGameChatScope(targetChatId);
+        const key = getUserKey(chatScope.chatId, forUserId);
+        const [[entry, receipt], { policy, checks }] = await Promise.all([
+          kv.getMany<[UserState, boolean]>([key, receiptKey]),
           getSlotQuotaPolicy(),
         ]);
+        if (receipt.value) return;
         if (!entry.value) return await ctx.reply("У игрока пока нет счёта в этой группе.");
 
         const now = DateTime.now().toMillis();
         const slotQuota = resetSlotQuota(entry.value, now, scope, policy);
         const result = await kv
           .atomic()
-          .check(entry, ...checks)
+          .check(entry, receipt, ...chatScope.checks, ...checks)
           .set(key, { ...entry.value, slotQuota })
+          .set(receiptKey, true)
           .commit();
         if (!result.ok) continue;
 
@@ -164,7 +170,8 @@ export default (bot: Bot) => {
       ) {
         return await ctx.reply("/run analytics [число дней] [id группы]");
       }
-      return await ctx.reply(await formatRedeemAnalytics(days, chatId));
+      const groupScope = chatId === undefined ? undefined : await getGameChatScope(chatId);
+      return await ctx.reply(await formatRedeemAnalytics(days, groupScope?.chatId));
     } else if (action === "userinfo") {
       if (!ctx.message.reply_to_message) {
         await ctx.reply(
@@ -200,20 +207,27 @@ export default (bot: Bot) => {
       }
       const { targetChatId, forUserId, amount } = payParsed;
 
-      const key = getUserKey(targetChatId, forUserId);
+      const repliedUser = ctx.message.reply_to_message?.from;
+      const displayName = repliedUser?.id === forUserId
+        ? repliedUser.username || repliedUser.first_name
+        : `User ID: ${forUserId}`;
       for (let attempt = 0; attempt < 5; attempt++) {
-        const entry = await kv.get<UserState>(key);
+        const scope = await getGameChatScope(targetChatId);
+        const key = getUserKey(scope.chatId, forUserId);
+        const [entry, receipt] = await kv.getMany<[UserState, boolean]>([key, receiptKey]);
+        if (receipt.value) return;
         const currentDay = getCurrentDay();
-        const user = entry.value ?? initUserState(
-          ctx.from?.username || ctx.from?.first_name || `User ID: ${forUserId}`,
-          currentDay,
-        );
+        const user = entry.value ?? initUserState(displayName, currentDay);
         const { state } = settleInactivity(user, currentDay);
         const coins = state.coins + amount;
+        if (!Number.isSafeInteger(coins)) {
+          return await ctx.reply("Итоговый баланс должен быть целым числом в допустимом диапазоне.");
+        }
         const result = await kv
           .atomic()
-          .check(entry)
+          .check(entry, receipt, ...scope.checks)
           .set(key, { ...state, coins })
+          .set(receiptKey, true)
           .commit();
         if (!result.ok) continue;
 
@@ -243,7 +257,8 @@ ${state.coins}${amount >= 0 ? `+${amount}` : amount} -> ${coins}`,
       }
       const { targetChatId, forUserId } = getParsed;
 
-      const userData = await kv.get<UserState>(getUserKey(targetChatId, forUserId));
+      const scope = await getGameChatScope(targetChatId);
+      const userData = await kv.get<UserState>(getUserKey(scope.chatId, forUserId));
 
       await ctx.reply(JSON.stringify(userData, null, 2), {
         reply_parameters: {
@@ -341,7 +356,7 @@ ${state.coins}${amount >= 0 ? `+${amount}` : amount} -> ${coins}`,
 
     const prefix = global
       ? [CURRENT_KEY]
-      : [CURRENT_KEY, ctx.chat.id.toString()];
+      : [CURRENT_KEY, (await getGameChatScope(ctx.chat.id)).chatId.toString()];
     const users = kv.list<UserState>({ prefix });
     const full = ctx.match.trim().split(/\s+/)[0] === "full";
     const today = getCurrentDay();

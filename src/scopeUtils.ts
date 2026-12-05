@@ -63,7 +63,10 @@ export const parseRunPayArgs = (
 ): RunPayTarget => {
   if (chatType === "group" || chatType === "supergroup") {
     const [a, b] = args;
-    if (!a || b === undefined || Number.isNaN(Number(a)) || Number.isNaN(Number(b))) {
+    if (
+      !Number.isSafeInteger(Number(a)) || Number(a) < 1 ||
+      b === undefined || !Number.isSafeInteger(Number(b))
+    ) {
       return { ok: false, message: "Хинт: /run pay <user_id> <amount> (в группе)" };
     }
     return { ok: true, targetChatId: 0, forUserId: Number(a), amount: Number(b) };
@@ -74,9 +77,9 @@ export const parseRunPayArgs = (
       c === undefined ||
       !a ||
       b === undefined ||
-      Number.isNaN(Number(c)) ||
-      Number.isNaN(Number(a)) ||
-      Number.isNaN(Number(b))
+      !Number.isSafeInteger(Number(c)) || Number(c) >= 0 ||
+      !Number.isSafeInteger(Number(a)) || Number(a) < 1 ||
+      !Number.isSafeInteger(Number(b))
     ) {
       return {
         ok: false,

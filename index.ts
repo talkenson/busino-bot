@@ -8,8 +8,10 @@ import horses from "./src/intents/horses.ts";
 import channel from "./src/intents/channel.ts";
 import chat from "./src/intents/chat.ts";
 import runnables from "./src/intents/runnables.ts";
+import registerChatMigration from "./src/chatMigration.ts";
 
 // init
+registerChatMigration(bot);
 runnables(bot);
 chat(bot);
 channel(bot);
@@ -37,6 +39,7 @@ if (IS_PRODUCTION) {
             return await handleUpdate(req);
           } catch (err) {
             console.error(err);
+            return new Response(null, { status: 500 });
           }
         }
       }

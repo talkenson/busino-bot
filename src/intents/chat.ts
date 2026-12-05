@@ -6,134 +6,74 @@ import {
 } from "../keys.ts";
 import { kv } from "../kv.ts";
 import { createDefaultSettings, type ChatData } from "./types.ts";
-import { isAdmin, stripFirst } from "../helpers.ts";
-import { ADMINS } from "../../constants.ts";
+import { isAdmin } from "../helpers.ts";
+import { getGameChatScope } from "../chatMigration.ts";
+import { getUpdateReceiptKey } from "../updateReceipt.ts";
 
 export default (bot: Bot) => {
   bot.command("regchat", async (ctx) => {
-    const userId = ctx.from?.id;
-
-    if (!userId || !ctx?.message?.message_id) return;
-
-    const isAdminUser = isAdmin(bot, ctx, true);
-
-    if (!isAdminUser) {
-      await ctx.reply("У вас нет прав, доступно только владельцу", {
-        reply_parameters: {
-          message_id: ctx.message?.message_id,
-        },
-      });
-      return;
+    if (!ctx.message || !ctx.from) return;
+    if (ctx.chat.type === "private" || !(await isAdmin(bot, ctx, true))) {
+      return await ctx.reply("Команда доступна владельцу группы.");
     }
 
-    try {
-      const a = kv.atomic();
-      a.set(getChatDataKey(ctx.chat.id), {
-        name: ctx.chat.title,
-        username: ctx.chat.username,
-      } as ChatData);
-      a.set(getChatNotificationKey(ctx.chat.id), true);
-      a.set(getChatSettingsKey(ctx.chat.id), createDefaultSettings());
-      await a.commit();
-      await ctx.reply("Чат успешно зарегистрирован", {
-        reply_parameters: {
-          message_id: ctx.message?.message_id,
-        },
-      });
-
-    } catch (e) {
-      console.error(e);
-      await ctx.reply("Чат не зарегистрирован", {
-        reply_parameters: {
-          message_id: ctx.message?.message_id,
-        },
-      });
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const { chatId, checks } = await getGameChatScope(ctx.chat.id);
+      const [notification, settings] = await kv.getMany([
+        getChatNotificationKey(chatId),
+        getChatSettingsKey(chatId),
+      ]);
+      const operation = kv.atomic()
+        .check(notification, settings, ...checks)
+        .set(getChatDataKey(chatId), {
+          name: ctx.chat.title,
+          username: ctx.chat.username ?? "",
+        } satisfies ChatData);
+      if (notification.value === null) operation.set(notification.key, true);
+      if (settings.value === null) operation.set(settings.key, createDefaultSettings());
+      if ((await operation.commit()).ok) {
+        return await ctx.reply("Чат успешно зарегистрирован.");
+      }
     }
 
-    return;
+    return await ctx.reply("Настройки чата меняются. Попробуй ещё раз.");
   });
 
   bot.command("notification", async (ctx) => {
-    if (!ctx.message?.text || !ctx.from.id) return;
-
-    const userId = ctx.from?.id;
-    if (!userId) return;
-
-    const isAdminUser = isAdmin(bot, ctx, true);
-
-    if (!isAdminUser) {
-      await ctx.reply("У вас нет прав, доступно только владельцу", {
-        reply_parameters: {
-          message_id: ctx.message?.message_id,
-        },
-      });
-      return;
+    if (!ctx.message || !ctx.from) return;
+    if (ctx.chat.type === "private" || !(await isAdmin(bot, ctx, true))) {
+      return await ctx.reply("Команда доступна владельцу группы.");
     }
 
-    const notification = await kv.get<boolean>(
-      getChatNotificationKey(ctx.chat.id),
-    );
-
-    const [action] = stripFirst(ctx.message.text).split(/\s+/);
-
+    const [action] = ctx.match.trim().split(/\s+/);
     if (action === "get") {
-      if (notification.value === null) {
-        await ctx.reply("Уведомления не настроены", {
-          reply_parameters: {
-            message_id: ctx.message?.message_id,
-          },
-        });
-        return;
-      }
-
-      await ctx.reply(
-        `Уведомления ${notification.value ? "ВКЛ" : "ВЫКЛ"} (используйте 'allow/deny')`,
-        {
-          reply_parameters: {
-            message_id: ctx.message?.message_id,
-          },
-        },
-      );
-      return;
-    } else if (action === "allow") {
-      if (!isAdmin) {
-        await ctx.reply("У вас нет прав", {
-          reply_parameters: {
-            message_id: ctx.message?.message_id,
-          },
-        });
-        return;
-      }
-
-      await kv.set(getChatNotificationKey(ctx.chat.id), true);
-      await ctx.reply(`Уведомления "ВКЛ" (используйте 'set allow/deny')`, {
-        reply_parameters: {
-          message_id: ctx.message?.message_id,
-        },
-      });
-    } else if (action === "deny") {
-      if (!isAdmin) {
-        await ctx.reply("У вас нет прав", {
-          reply_parameters: {
-            message_id: ctx.message?.message_id,
-          },
-        });
-        return;
-      }
-
-      await kv.set(getChatNotificationKey(ctx.chat.id), false);
-      await ctx.reply(`Уведомления "ВЫКЛ" (используйте 'set allow/deny')`, {
-        reply_parameters: {
-          message_id: ctx.message?.message_id,
-        },
-      });
-    } else {
-      await ctx.reply("Неизвестное действие", {
-        reply_parameters: {
-          message_id: ctx.message?.message_id,
-        },
-      });
-      return;
+      const { chatId } = await getGameChatScope(ctx.chat.id);
+      const { value } = await kv.get<boolean>(getChatNotificationKey(chatId));
+      return await ctx.reply(value === null
+        ? "Уведомления не настроены."
+        : `Уведомления ${value ? "включены" : "отключены"}.`);
     }
+    if (action !== "allow" && action !== "deny") {
+      return await ctx.reply("/notification get · /notification allow · /notification deny");
+    }
+
+    const receiptKey = getUpdateReceiptKey(ctx.me.id, ctx.update.update_id);
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const { chatId, checks } = await getGameChatScope(ctx.chat.id);
+      const receipt = await kv.get<boolean>(receiptKey);
+      if (receipt.value) return;
+
+      const enabled = action === "allow";
+      const result = await kv.atomic()
+        .check(receipt, ...checks)
+        .set(getChatNotificationKey(chatId), enabled)
+        .set(receiptKey, true)
+        .commit();
+      if (result.ok) {
+        return await ctx.reply(enabled ? "Уведомления включены." : "Уведомления отключены.");
+      }
+    }
+
+    return await ctx.reply("Настройки чата меняются. Попробуй ещё раз.");
   });
 };

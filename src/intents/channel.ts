@@ -1,6 +1,7 @@
 import { Bot } from "grammy";
 import { getChatNotificationKey, withoutId } from "../keys.ts";
 import { kv } from "../kv.ts";
+import { getCurrentTelegramChatId } from "../chatMigration.ts";
 
 export default (bot: Bot) => {
   bot.on("channel_post", async (ctx) => {
@@ -10,23 +11,24 @@ export default (bot: Bot) => {
       } catch (e) {
         console.error(e);
       }
+      return;
     }
 
     const chats = await kv.list<boolean>({
       prefix: withoutId(getChatNotificationKey(1)),
     });
 
-    const allowedChats: number[] = [];
+    const allowedChats = new Set<number>();
 
     for await (const chat of chats) {
       if (chat.value === true) {
         const id = parseInt(chat.key.at(-1)! as string);
 
-        allowedChats.push(id);
+        allowedChats.add(await getCurrentTelegramChatId(id));
       }
     }
 
-    allowedChats.forEach(async (chatId) => {
+    await Promise.all([...allowedChats].map(async (chatId) => {
       try {
         await bot.api.forwardMessage(
           chatId,
@@ -36,6 +38,6 @@ export default (bot: Bot) => {
       } catch (e) {
         console.error("Could not forward channel post", e);
       }
-    });
+    }));
   });
 };

@@ -7,18 +7,19 @@ export const getUserKey = (chatId: number, id: number) =>
 export const getCodeKey = (id: string) =>
   [`${CURRENT_KEY}-code-treasure`, id] as const;
 
-/** Horses: bet/result per chat and date. */
+export const getHorseKey = (chatId: number, part: string) =>
+  [`${CURRENT_KEY}-intent-horse`, chatId.toString(), part] as const;
+
+/** Legacy date-based keys for horses. */
 export const createHorsesKey = (
   chatId: number,
   intentType: string,
   currentDate: DateTime,
 ) =>
   [
-    `${CURRENT_KEY}-intent-horse`,
-    chatId.toString(),
-    intentType,
+    ...getHorseKey(chatId, intentType),
     currentDate.toFormat("MM-dd-yyyy"),
   ] as const;
 
 export const getCasinoHorseRevenueKey = (chatId: number) =>
-  [`${CURRENT_KEY}-intent-horse`, chatId.toString(), "revenue"] as const;
+  getHorseKey(chatId, "revenue");

@@ -36,16 +36,17 @@ const createDataSeries = (
   distance: number,
   velocity: number,
   deviation: number,
+  getRandom: () => number,
 ) => {
   let prevSpeed = velocity;
-  let sum = 0;
+  let sum = velocity;
   const series: number[] = [velocity];
   while (sum < distance) {
     const newSpeed = Math.min(
       velocity + deviation,
       Math.max(
         velocity - deviation,
-        round(prevSpeed + (random() - 0.5) * 2 * deviation, 3),
+        round(prevSpeed + (getRandom() - 0.5) * 2 * deviation, 3),
       ),
     );
     sum += newSpeed;
@@ -56,18 +57,43 @@ const createDataSeries = (
   return series;
 };
 
-// speed function generation
-export const createSpeeds = (horsesCount: number, winnerPosition: number) => {
+/** Fractional simulation step at which the horse crosses the finish line. */
+export const getFinishTime = (series: number[]): number => {
+  let position = 0;
+  for (let step = 0; step < series.length; step++) {
+    const speed = series[step];
+    if (position + speed >= distance) {
+      return step + (distance - position) / speed;
+    }
+    position += speed;
+  }
+  return Infinity;
+};
+
+export const createSpeeds = (
+  horsesCount: number,
+  winnerPosition: number,
+  getRandom = random,
+) => {
   const serieses = Array.from({ length: horsesCount }, () =>
-    createDataSeries(distance, baseVelocity, maxDeviation),
+    createDataSeries(distance, baseVelocity, maxDeviation, getRandom),
   );
   const actualWinnerId = serieses
-    .map((s, id) => ({ len: s.length, id }))
-    .toSorted((s1, s2) => s1.len - s2.len)[0].id;
+    .map((series, id) => ({ finish: getFinishTime(series), id }))
+    .toSorted((first, second) => first.finish - second.finish)[0].id;
 
   const tempSeries = serieses[actualWinnerId];
   serieses[actualWinnerId] = serieses[winnerPosition];
   serieses[winnerPosition] = tempSeries;
+
+  // Give the winner a visible finish even when two trajectories cross within one frame.
+  const firstLosingStep = Math.ceil(getFinishTime(tempSeries)) + 8;
+  for (let id = 0; id < serieses.length; id++) {
+    if (id === winnerPosition) continue;
+    const finishStep = Math.floor(getFinishTime(serieses[id]));
+    const delay = Math.max(0, firstLosingStep - finishStep);
+    if (delay > 0) serieses[id] = [...Array<number>(delay).fill(0), ...serieses[id]];
+  }
   return serieses;
 };
 
