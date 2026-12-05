@@ -3,6 +3,8 @@ export type ChatData = {
   name: string;
 };
 
-export type ChatSettings = {};
+export type ChatSettings = {
+  slotCleanup?: boolean;
+};
 
 export const createDefaultSettings = (): ChatSettings => ({});

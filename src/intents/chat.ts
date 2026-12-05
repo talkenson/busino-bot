@@ -5,12 +5,61 @@ import {
   getChatNotificationKey,
 } from "../keys.ts";
 import { kv } from "../kv.ts";
-import { createDefaultSettings, type ChatData } from "./types.ts";
+import { createDefaultSettings, type ChatData, type ChatSettings } from "./types.ts";
 import { isAdmin } from "../helpers.ts";
 import { getGameChatScope } from "../chatMigration.ts";
 import { getUpdateReceiptKey } from "../updateReceipt.ts";
 
 export default (bot: Bot) => {
+  bot.command("slotcleanup", async (ctx) => {
+    if (!ctx.message || !ctx.from) return;
+    if (ctx.chat.type !== "group" && ctx.chat.type !== "supergroup") {
+      return await ctx.reply("Настройка доступна в группе.");
+    }
+
+    const args = ctx.match.trim().split(/\s+/).filter(Boolean);
+    const [action] = args;
+    if (args.length === 0) {
+      const { chatId } = await getGameChatScope(ctx.chat.id);
+      const { value } = await kv.get<ChatSettings>(getChatSettingsKey(chatId));
+      return await ctx.reply(value?.slotCleanup === true
+        ? "Очистка слотов включена."
+        : "Очистка слотов отключена.");
+    }
+    if (args.length !== 1 || (action !== "on" && action !== "off")) {
+      return await ctx.reply("/slotcleanup on — включить · /slotcleanup off — отключить");
+    }
+    if (ctx.message.sender_chat) {
+      return await ctx.reply("Отправь команду от своего имени.");
+    }
+    if (!(await isAdmin(bot, ctx))) {
+      return await ctx.reply("Настройка доступна администратору группы.");
+    }
+
+    const receiptKey = getUpdateReceiptKey(ctx.me.id, ctx.update.update_id);
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const { chatId, checks } = await getGameChatScope(ctx.chat.id);
+      const [settings, receipt] = await kv.getMany<[ChatSettings, boolean]>([
+        getChatSettingsKey(chatId),
+        receiptKey,
+      ]);
+      if (receipt.value) return;
+
+      const result = await kv.atomic()
+        .check(settings, receipt, ...checks)
+        .set(settings.key, { ...settings.value, slotCleanup: action === "on" } satisfies ChatSettings)
+        .set(receiptKey, true)
+        .commit();
+      if (result.ok) {
+        return await ctx.reply(action === "on"
+          ? "Очистка слотов включена. Боту нужно право «Удаление сообщений»."
+          : "Очистка слотов отключена.");
+      }
+    }
+
+    return await ctx.reply("Настройки чата меняются. Попробуй ещё раз.");
+  });
+
   bot.command("regchat", async (ctx) => {
     if (!ctx.message || !ctx.from) return;
     if (ctx.chat.type === "private" || !(await isAdmin(bot, ctx, true))) {

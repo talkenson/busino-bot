@@ -449,6 +449,21 @@ ${state.coins}${amount >= 0 ? `+${amount}` : amount} -> ${coins}`,
   bot.command("top", (ctx) => showTop(ctx, false));
   bot.command("topall", (ctx) => showTop(ctx, true));
 
+  bot.command("limit", async (ctx) => {
+    if (!ctx.chat || !isGameChatType(ctx.chat.type)) return;
+    const user = await getUserStateSafe(ctx);
+    if (!user) return;
+
+    const { policy } = await getSlotQuotaPolicy();
+    const limits = getSlotLimits(user, DateTime.now().toMillis(), policy);
+    await ctx.reply(locales.slotLimits(limits), {
+      reply_parameters: {
+        message_id: ctx.msg.message_id,
+        allow_sending_without_reply: true,
+      },
+    });
+  });
+
   bot.command("balance", async (ctx) => {
     const id = ctx.from?.id;
     if (!id || !ctx.chat || !isGameChatType(ctx.chat.type)) {

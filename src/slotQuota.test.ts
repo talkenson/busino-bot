@@ -61,6 +61,25 @@ describe("slot quota", () => {
     expect(getSlotLimits(state, monday + week).weekRemaining).toBe(32);
   });
 
+  it("allows only three spins in a reopened window when three remain for the week", () => {
+    let state = user();
+    for (let i = 0; i < SLOT_WEEK_LIMIT - 3; i++) {
+      state = spend(state, monday + Math.floor(i / SLOT_WINDOW_LIMIT) * 5 * hour);
+    }
+
+    const windowReset = monday + 25 * hour;
+    const resetLimits = getSlotLimits(state, windowReset);
+    expect(resetLimits.windowRemaining).toBe(6);
+    expect(resetLimits.weekRemaining).toBe(3);
+    for (let i = 0; i < 3; i++) state = spend(state, windowReset);
+
+    const fourth = claimSlotAttempt(state, windowReset);
+    expect(fourth.ok).toBe(false);
+    expect(fourth.limits.windowRemaining).toBe(3);
+    expect(fourth.limits.weekRemaining).toBe(0);
+    expect(fourth.limits.nextSpinAt).toBe(monday + week);
+  });
+
   it("spends regular attempts before bonuses and preserves individual expiry", () => {
     const fresh = user(addSlotBonus(user(), monday));
     const state = spend(fresh, monday + hour);

@@ -3,9 +3,19 @@ import { round } from "./generators/utils.ts";
 import { DAYS_OF_INACTIVITY_TO_HIDE_IN_TOP } from "../constants.ts";
 import { getDateFromMillis } from "./dayMath.ts";
 import type { SlotLimits, SlotQuotaPolicy } from "./slotQuota.ts";
+import { PAIR_BONUSES, STAKE_PRICE, TRIPLE_PAYOUTS } from "./slotPrize.ts";
 
 const formatGameTime = (timestamp: number) =>
   getDateFromMillis(timestamp).toFormat("dd.LL 'в' HH:mm");
+
+const escapeHtml = (text: string) =>
+  text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+
+const availableSlotSpins = (limits: SlotLimits) =>
+  Math.min(limits.windowRemaining + limits.bonusRemaining, limits.weekRemaining);
+
+const nextSlotSpin = (timestamp: number) =>
+  `Следующая крутка ${formatGameTime(timestamp)} (UTC+7).`;
 
 export const locales = {
   horsesHelp() {
@@ -26,7 +36,10 @@ export const locales = {
   },
 
   attemptsLimit(limits: SlotLimits) {
-    return `Лимит круток исчерпан.\n${locales.slotLimits(limits)}`;
+    return [
+      "Лимит круток исчерпан.",
+      limits.nextSpinAt !== null ? nextSlotSpin(limits.nextSpinAt) : "",
+    ].filter(Boolean).join(" ");
   },
 
   slotLimits(limits: SlotLimits) {
@@ -39,11 +52,10 @@ export const locales = {
     const bonuses = limits.bonusRemaining > 0
       ? `Бонусных круток — ${limits.bonusRemaining}.`
       : "";
-    const next = limits.nextSpinAt === null
-      ? ""
-      : `Следующая крутка ${formatGameTime(limits.nextSpinAt)} (UTC+7).`;
+    const next = limits.nextSpinAt === null ? "" : nextSlotSpin(limits.nextSpinAt);
     return [
-      `Круток в окне — ${limits.windowRemaining} из ${limits.windowLimit} (${windowReset}).`,
+      `Доступно сейчас — ${availableSlotSpins(limits)}.`,
+      `За 5 часов — ${limits.windowRemaining} из ${limits.windowLimit} (${windowReset}).`,
       `За неделю — ${limits.weekRemaining} из ${limits.weekLimit} (${weekReset}).`,
       bonuses,
       next,
@@ -51,40 +63,29 @@ export const locales = {
   },
 
   notEnoughCoins(coins: number) {
-    return `${getRandomFromArray([
-      "А ты думал, что я тебе деньги дам? 😂",
-      "Кажется, у кого-то закончились монеты. 😢",
-    ])} \nКрутить барабан стоит ${coins} монет.`;
+    return `Не хватает монет. Крутка стоит ${plural(coins, ["монету", "монеты", "монет"], true)}.`;
   },
 
-  win(wonCoins: number, lostCoins: number) {
-    const targetCoins = wonCoins - lostCoins;
-    const pluralizedWonCoins = plural(targetCoins, [
-      "монету",
-      "монеты",
-      "монет",
-    ]);
-
-    return getRandomFromArray([
-      `Поздравляю, ты выиграл <i>${wonCoins} - ${lostCoins} (ставка) = <b>${targetCoins} ${pluralizedWonCoins}</b></i>! 🎉 Наслаждайся своей удачей и продолжай играть, чтобы еще больше увеличить свой капитал!`,
-      `Ого, ты сегодня и правда везунчик! Твой выигрыш составил <i>${wonCoins} - ${lostCoins} (ставка) = <b>${targetCoins} ${pluralizedWonCoins}</b></i>! 💰 Поздравляю с впечатляющим результатом! Наслаждайся игрой и не забывай, что завтра тебе всегда доступно еще больше возможностей!`,
-      `Лед тронулся! Ты сорвал куш в размере <i>${wonCoins} - ${lostCoins} (ставка) = <b>${targetCoins} ${pluralizedWonCoins}</b></i>! 💸 Поздравляю с великолепным выигрышем! Теперь у тебя много вариантов, как потратить свои новые сокровища!`,
-      `Господи, удача на тебе улыбается! 😃 Ты выиграл <i>${wonCoins} - ${lostCoins} (ставка) = <b>${targetCoins} ${pluralizedWonCoins}</b></i> и сделал свой день ярче! Продолжай в том же духе и получай еще больше радости от игры!`,
-    ]);
+  slotResult(delta: number, balance: number, jackpot: boolean, name?: string) {
+    const value = delta === 0
+      ? "В ноль"
+      : `${delta > 0 ? "+" : "−"}${plural(Math.abs(delta), ["монета", "монеты", "монет"], true)}`;
+    return [
+      jackpot ? "🎰 777!" : "🎰",
+      name ? `<b>${escapeHtml(name)}</b> ·` : "",
+      `${value} · баланс <b>${balance}</b>`,
+    ].filter(Boolean).join(" ");
   },
 
-  lose(lostAmount: number, compensation: number) {
-    const pluralizedLostAmount = plural(
-      lostAmount - compensation,
-      ["монету", "монеты", "монет"],
-      true,
-    );
-
-    return getRandomFromArray([
-      `Ай-ай-ай, сегодня удача не на твоей стороне! Ты потерял <i>${lostAmount} - ${compensation} (компенсация) = <b>${pluralizedLostAmount}</b></i> 💸 Не унывай, в следующий раз обязательно повезет!`,
-      `Ой-ой, кажется, сегодня тебе не суждено было победить. Твой банковский баланс стал на <i>${lostAmount} - ${compensation} (компенсация) = <b>${pluralizedLostAmount}</b></i> меньше 🙇‍♂️ Но не расстраивайся, у тебя всегда есть возможность вернуться и сорвать большой куш!`,
-      `Упс, казино победило сегодня. Ты потерял <i>${lostAmount} - ${compensation} (компенсация) = <b>${pluralizedLostAmount}</b></i> в этой игре. Не отчаивайся, следующий расклад обязательно будет в твою пользу!`,
-    ]);
+  slotAvailability(limits: SlotLimits) {
+    if (limits.nextSpinAt !== null) {
+      const exhausted = limits.weekRemaining === 0 ? "Недельный лимит исчерпан. " : "";
+      return exhausted + nextSlotSpin(limits.nextSpinAt);
+    }
+    const remaining = availableSlotSpins(limits);
+    const weekLimitsSpins = limits.weekRemaining <= limits.windowRemaining + limits.bonusRemaining;
+    const count = plural(remaining, ["крутка", "крутки", "круток"], true);
+    return `Ещё ${count}${weekLimitsSpins ? " до конца игровой недели" : ""}.`;
   },
 
   bankTax(tax: number, days: number) {
@@ -150,37 +151,25 @@ export const locales = {
   },
 
   freespinQuote(code: string) {
-    return `\nℹ️ <i>Кто-то может применить подарочный код в личке \n<code>/redeem ${code}</code> и получить бонусную крутку сверх лимита за 5 часов. Она стоит столько же, сколько обычная крутка, расходует недельную квоту и действует 5 часов. Кто же окажется самым быстрым?</i>`;
+    return `🎁 Бонус сверх пятичасовой квоты — <code>/redeem ${code}</code> в личке с ботом. Бонус действует 5 часов, крутка стоит как обычная и входит в недельный лимит.`;
   },
 
   freespinRedeemedQuote() {
-    return `\n✅ <i>Тут был подарочный код, но он уже активирован! \nМожет повезет в следующий раз?</i>`;
+    return "✅ Подарочный код уже использован.";
   },
 
   help(slotPrice: number, policy: SlotQuotaPolicy) {
     return [
-      "Привет! Я чат-бот казино и готов рассказать тебе о правилах наших игр и функциях.",
+      `Отправь 🎰, чтобы сыграть. Крутка стоит ${plural(slotPrice, ["монету", "монеты", "монет"], true)}.`,
+      `Лимиты — ${policy.windowLimit} за 5 часов и ${policy.weekLimit} за 7 дней с первой крутки в каждом периоде.`,
       "",
-      '🎰 В игре "Слоты" у нас есть несколько выигрышных комбинаций:',
-      "- Если выпадает 3 семерки, ты выиграешь 77 монет.",
-      "- Если выпадает 3 лимона, ты выиграешь 30 монет.",
-      "- Если выпадает 3 ягоды, ты выиграешь 23 монеты.",
-      "- Если выпадает 3 бара, ты получишь 21 монету.",
-      "- Если выпадает 2 одинаковых символа, то выигрыш составит 4 + ценности всех значков монет.",
-      "- Во всех остальных случаях вы получите компенсацию из суммы ценностей значков.",
+      `Выплаты за тройки — семёрки ${TRIPLE_PAYOUTS[3]}, лимоны ${TRIPLE_PAYOUTS[2]}, вишни ${TRIPLE_PAYOUTS[1]}, бары ${TRIPLE_PAYOUTS[0]}.`,
+      `Бары и вишни дают по ${STAKE_PRICE[0]}, лимоны по ${STAKE_PRICE[2]}, семёрки по ${STAKE_PRICE[3]}. За три разных символа выплачивается их сумма.`,
+      `За пару к сумме прибавляется ${PAIR_BONUSES[3]} для семёрок, ${PAIR_BONUSES[2]} для лимонов или ${PAIR_BONUSES[0]} для остальных.`,
       "",
-      `Каждая круточка стоит ${plural(slotPrice, ["монету", "монеты", "монет"], true)}.`,
-      "",
-      `Можно сделать до ${policy.windowLimit} круток за 5 часов и до ${policy.weekLimit} за 7 дней.`,
-      "Пятичасовое окно и недельный отсчёт начинаются с первой крутки. После истечения недельной квоты или общего сброса новая неделя начнётся со следующей крутки.",
-      "Редим даёт бонусную крутку сверх пятичасовой квоты. Она расходует недельную квоту и стоит столько же, сколько обычная.",
-      "Кстати, иногда выпадают подарочные коды с круток других игроков, следи за чатом!",
-      "",
-      "💰 /top показывает рейтинг текущей группы, а /topall — рейтинг всех групп по лучшему балансу каждого игрока.",
-      "",
-      "🤔 Если у тебя возникнут вопросы или нужна помощь, не стесняйся спросить! Я всегда готов помочь.",
-      "",
-      "Удачи на наших играх! 🍀",
+      "/balance — баланс · /limit — крутки и время сброса",
+      "/horse info — скачки · /top — топ группы · /topall — общий топ",
+      "/slotcleanup — статус очистки слотов в группе",
     ].join("\n");
   },
 };

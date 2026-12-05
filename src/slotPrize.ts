@@ -1,7 +1,7 @@
-import { match, P } from "ts-pattern";
-
 export const STICKERS = ["bar", "cherry", "lemon", "seven"] as const;
 export const STAKE_PRICE = [1, 1, 2, 3];
+export const TRIPLE_PAYOUTS = [15, 21, 33, 77] as const;
+export const PAIR_BONUSES = [3, 3, 5, 8] as const;
 
 export const getMaxFrequency = (arr: number[]) => {
   const map = new Map<number, number>();
@@ -24,13 +24,9 @@ export const getPrize = (
   maxFrequent: number,
   maxFrequency: number,
   rolls: number[],
-) =>
-  match([STICKERS[maxFrequent], maxFrequency])
-    .with(["seven", 3], () => 77)
-    .with(["lemon", 3], () => 30)
-    .with(["cherry", 3], () => 23)
-    .with(["bar", 3], () => 21)
-    .with(["seven", 2], () => 10 + getRollsSum(rolls))
-    .with(["lemon", 2], () => 6 + getRollsSum(rolls))
-    .with([P._, 2], () => 4 + getRollsSum(rolls))
-    .otherwise(() => getRollsSum(rolls) - 3);
+) => {
+  const sum = getRollsSum(rolls);
+  if (maxFrequency === 3) return TRIPLE_PAYOUTS[maxFrequent] ?? sum;
+  if (maxFrequency === 2) return (PAIR_BONUSES[maxFrequent] ?? PAIR_BONUSES[0]) + sum;
+  return sum;
+};
