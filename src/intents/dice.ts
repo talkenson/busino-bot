@@ -1,8 +1,9 @@
 import { Bot } from "grammy";
-import { ATTEMPTS_LIMIT, CASINO_DICE } from "../../constants.ts";
+import { DateTime } from "luxon";
+import { CASINO_DICE } from "../../constants.ts";
 import { settleInactivity } from "../bankTax.ts";
 import {
-  getCurrentDay,
+  getDateFromMillis,
   getFreespinCode,
   getMaxFrequency,
   getPrize,
@@ -13,9 +14,9 @@ import { kv } from "../kv.ts";
 import { locales } from "../locales.ts";
 import type { UserState } from "../types.ts";
 import { linkFreespinCode } from "./redeemCode.ts";
-import { isMoreRollsAvailable, plural } from "../utils.ts";
 import { isGameChatType } from "../scopeUtils.ts";
-import { getSlotPrice } from "../slotPricing.ts";
+import { getSlotPrice, getSlotQuotaPolicy } from "../slotSettings.ts";
+import { claimSlotAttempt } from "../slotQuota.ts";
 
 const playSlots = async (
   chatId: number,
@@ -28,15 +29,16 @@ const playSlots = async (
   const prize = getPrize(...getMaxFrequency(values));
 
   for (let attempt = 0; attempt < 5; attempt++) {
-    const entry = await kv.get<UserState>(key);
-    const currentDay = getCurrentDay();
-    const today = currentDay.toMillis();
+    const [entry, { policy, checks }] = await Promise.all([
+      kv.get<UserState>(key),
+      getSlotQuotaPolicy(),
+    ]);
+    const now = DateTime.now().toMillis();
+    const currentDay = getDateFromMillis(now).startOf("day");
     const user = entry.value ?? initUserState(displayName, currentDay);
-    const isCurrentDay = today === user.lastDayUtc;
-    const attemptsLimit = ATTEMPTS_LIMIT + (user.extraAttempts ?? 0);
-
-    if (isCurrentDay && user.attemptCount >= attemptsLimit) {
-      return { status: "limit", attemptsLimit } as const;
+    const claim = claimSlotAttempt(user, now, policy);
+    if (!claim.ok) {
+      return { status: "limit", limits: claim.limits } as const;
     }
 
     const { state, tax, days } = settleInactivity(user, currentDay);
@@ -47,15 +49,13 @@ const playSlots = async (
     const nextUserState: UserState = {
       ...state,
       coins: state.coins + prize - fixedLoss,
-      lastDayUtc: today,
-      lastSpinDayUtc: today,
-      attemptCount: isCurrentDay ? user.attemptCount + 1 : 1,
-      extraAttempts: isCurrentDay ? user.extraAttempts : 0,
+      lastSpinDayUtc: currentDay.toMillis(),
+      slotQuota: claim.quota,
     };
 
     const result = await kv
       .atomic()
-      .check(entry)
+      .check(entry, ...checks)
       .set(key, nextUserState)
       .commit();
     if (result.ok) {
@@ -64,6 +64,7 @@ const playSlots = async (
         nextUserState,
         prize,
         fixedLoss,
+        limits: claim.limits,
         tax,
         days,
       } as const;
@@ -104,7 +105,7 @@ export default (bot: Bot) =>
         values,
       );
       if (spin.status === "limit") {
-        await ctx.reply(locales.attemptsLimit(spin.attemptsLimit), {
+        await ctx.reply(locales.attemptsLimit(spin.limits), {
           reply_to_message_id: ctx.update.message?.message_id,
           parse_mode: "HTML",
         });
@@ -124,7 +125,7 @@ export default (bot: Bot) =>
         );
       }
 
-      const { nextUserState, prize, fixedLoss, tax, days } = spin;
+      const { nextUserState, prize, fixedLoss, limits, tax, days } = spin;
       const isWin = prize > fixedLoss;
       const taxText = days > 0 ? locales.bankTax(tax, days) : "";
       const isNotPrivateChat = ctx.chat.type !== "private";
@@ -134,16 +135,11 @@ export default (bot: Bot) =>
         : locales.lose(fixedLoss, prize);
       const yourBalance = locales.yourBalance(nextUserState.coins);
 
-      const moreRolls = isMoreRollsAvailable(nextUserState);
-
-      const attemptsLeft =
-        moreRolls > 0
-          ? `(у Вас ещё ${plural(moreRolls, ["попытка", "попытки", "попыток"], true)})`
-          : "(у Вас больше не осталось попыток)";
-
       try {
         await ctx.reply(
-          [result, yourBalance, attemptsLeft, taxText].join("\n"),
+          [result, yourBalance, locales.slotLimits(limits), taxText]
+            .filter(Boolean)
+            .join("\n"),
           {
             reply_to_message_id: ctx.update.message?.message_id,
             parse_mode: "HTML",

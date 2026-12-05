@@ -26,9 +26,6 @@ export const initUserState = (
     coins: 100,
     lastSpinDayUtc: null,
     lastTaxDayUtc: day,
-    lastDayUtc: day,
-    attemptCount: 0,
-    extraAttempts: 0,
   };
 };
 
@@ -43,7 +40,7 @@ export {
 };
 
 export const getFreespinCode = async (userId: number, chatId: number) => {
-  if (Math.random() <= FREECODE_PROB) {
+  if (Math.random() < FREECODE_PROB) {
     const code = await createFreespinCode(userId, chatId);
     return code;
   }

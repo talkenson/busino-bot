@@ -1,4 +1,5 @@
 import { Bot, type CommandContext, type Context } from "grammy";
+import { DateTime } from "luxon";
 import {
   getCurrentDay,
   getDateFromMillis,
@@ -25,7 +26,15 @@ import {
   parseRunPayArgs,
   parseUserStateKey,
 } from "../scopeUtils.ts";
-import { getSlotPrice, parseSlotPrice, setSlotPrice } from "../slotPricing.ts";
+import {
+  getSlotPrice,
+  getSlotQuotaPolicy,
+  parsePositiveInteger,
+  resetAllSlotWeeks,
+  setSlotPrice,
+  setSlotQuotaPolicy,
+} from "../slotSettings.ts";
+import { getSlotLimits, resetSlotQuota, SLOT_WINDOW_HOURS } from "../slotQuota.ts";
 import { getLastSpinDayUtc, settleInactivity } from "../bankTax.ts";
 import { formatRedeemAnalytics } from "../redeemJournal.ts";
 
@@ -55,7 +64,7 @@ export default (bot: Bot) => {
       if (input === "reset") {
         await setSlotPrice(null);
       } else if (input !== undefined) {
-        const price = parseSlotPrice(input);
+        const price = parsePositiveInteger(input);
         if (price === undefined) {
           return await ctx.reply("Цена должна быть целым числом больше нуля.");
         }
@@ -66,6 +75,78 @@ export default (bot: Bot) => {
       return await ctx.reply(
         `Крутка в этом сезоне стоит ${price} (${source}) во всех группах.\n/run price <цена> меняет её, /run price reset возвращает настройку из .env.`,
       );
+    } else if (action === "limits") {
+      if (args.length === 1 && args[0] === "reset") {
+        await setSlotQuotaPolicy(null);
+      } else if (args.length > 0) {
+        const [window, week] = args;
+        const windowLimit = parsePositiveInteger(window);
+        const weekLimit = week === undefined ? undefined : parsePositiveInteger(week);
+        if (args.length !== 2 || windowLimit === undefined || weekLimit === undefined) {
+          return await ctx.reply("/run limits <круток за окно> <круток за неделю> или /run limits reset");
+        }
+        await setSlotQuotaPolicy({ windowLimit, weekLimit });
+      }
+
+      const { policy, hasOverride } = await getSlotQuotaPolicy();
+      const source = hasOverride ? "из /run limits" : "из настроек запуска";
+      return await ctx.reply(
+        `Квоты сезона во всех группах — ${policy.windowLimit} за ${SLOT_WINDOW_HOURS} часов и ${policy.weekLimit} за неделю (${source}).\n/run limits <окно> <неделя> меняет квоты, /run limits reset возвращает настройки запуска.`,
+      );
+    } else if (action === "resetweek") {
+      if (args.length > 0) return await ctx.reply("/run resetweek");
+
+      await resetAllSlotWeeks();
+      return await ctx.reply(
+        "Недельные квоты сброшены во всех группах сезона. У каждого игрока новая неделя начнётся со следующей крутки.",
+      );
+    } else if (action === "resetlimits") {
+      const privateChat = ctx.chat.type === "private";
+      const targetArgCount = privateChat ? 2 : 1;
+      const scope = args[targetArgCount] ?? "all";
+      const target = applyRunGetUserGroupChat(
+        parseRunGetUserArgs(ctx.chat.type, args.slice(0, targetArgCount)),
+        ctx.chat.id,
+      );
+      if (
+        args.length > targetArgCount + 1 ||
+        !target.ok ||
+        !Number.isSafeInteger(target.forUserId) ||
+        target.forUserId < 1 ||
+        !Number.isSafeInteger(target.targetChatId) ||
+        target.targetChatId >= 0 ||
+        (scope !== "window" && scope !== "week" && scope !== "all")
+      ) {
+        const groupArg = privateChat ? "<id группы> " : "";
+        return await ctx.reply(`/run resetlimits ${groupArg}<id игрока> [window|week|all]`);
+      }
+
+      const { targetChatId, forUserId } = target;
+      const key = getUserKey(targetChatId, forUserId);
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const [entry, { policy, checks }] = await Promise.all([
+          kv.get<UserState>(key),
+          getSlotQuotaPolicy(),
+        ]);
+        if (!entry.value) return await ctx.reply("У игрока пока нет счёта в этой группе.");
+
+        const now = DateTime.now().toMillis();
+        const slotQuota = resetSlotQuota(entry.value, now, scope, policy);
+        const result = await kv
+          .atomic()
+          .check(entry, ...checks)
+          .set(key, { ...entry.value, slotQuota })
+          .commit();
+        if (!result.ok) continue;
+
+        const scopeName = scope === "window" ? "окно" : scope === "week" ? "неделю" : "обе квоты";
+        const limits = getSlotLimits({ ...entry.value, slotQuota }, now, policy);
+        return await ctx.reply(
+          `Сбросил ${scopeName} игроку ${forUserId} в группе ${targetChatId}.\n${locales.slotLimits(limits)}`,
+        );
+      }
+
+      return await ctx.reply("Лимиты менялись одновременно со сбросом. Попробуй ещё раз.");
     } else if (action === "analytics") {
       if (ctx.chat.type !== "private") {
         return await ctx.reply("Открой /run analytics в личке с ботом.");
@@ -173,6 +254,9 @@ ${state.coins}${amount >= 0 ? `+${amount}` : amount} -> ${coins}`,
       await ctx.reply(
         "available: \n\
 - /run price [цена или reset] — цена крутки для всех групп \n\
+- /run limits [окно неделя или reset] — квоты всех групп \n\
+- /run resetweek — сброс недельной квоты всем группам сезона \n\
+- /run resetlimits [id группы в личке] <id игрока> [window|week|all] — сброс квоты игроку \n\
 - /run analytics [дни] [id группы] — пары редимов за период, в личке \n\
 - userinfo (replied) \n\
 - pay: в группе — /run pay <user_id> <amount>; в личке — /run pay <group_chat_id> <user_id> <amount> \n\
@@ -203,8 +287,11 @@ ${state.coins}${amount >= 0 ? `+${amount}` : amount} -> ${coins}`,
   });
 
   bot.command("help", async (ctx) => {
-    const { price } = await getSlotPrice();
-    await ctx.reply(locales.help(price), {
+    const [{ price }, { policy }] = await Promise.all([
+      getSlotPrice(),
+      getSlotQuotaPolicy(),
+    ]);
+    await ctx.reply(locales.help(price, policy), {
       reply_to_message_id: ctx.update.message?.message_id,
     });
   });
@@ -261,12 +348,11 @@ ${state.coins}${amount >= 0 ? `+${amount}` : amount} -> ${coins}`,
 
     const bestByUser = new Map<string, UserState>();
 
-    const renames = Object.fromEntries(
-      (await collectList<string>(["renames"])).map(({ key, value }) => [
-        key[1],
-        value,
-      ]),
-    );
+    const [renameEntries, quotaSettings] = await Promise.all([
+      collectList<string>(["renames"]),
+      global ? undefined : getSlotQuotaPolicy(),
+    ]);
+    const renames = Object.fromEntries(renameEntries.map(({ key, value }) => [key[1], value]));
 
     for await (const user of users) {
       const key = parseUserStateKey(user.key, CURRENT_KEY);
@@ -315,7 +401,7 @@ ${state.coins}${amount >= 0 ? `+${amount}` : amount} -> ${coins}`,
 
     const lines = usersByPlace.flatMap((users, i) => {
       const names = users.map((user) =>
-        formatUserToPlace(user, i === 0, !global)
+        formatUserToPlace(user, i === 0, !global, quotaSettings?.policy)
       );
       const place = `${i + 1}.`;
       return names.length === 1
@@ -357,7 +443,9 @@ ${state.coins}${amount >= 0 ? `+${amount}` : amount} -> ${coins}`,
     const user = await getUserStateSafe(ctx);
     if (!user) return;
 
-    const today = getCurrentDay();
+    const { policy } = await getSlotQuotaPolicy();
+    const now = DateTime.now().toMillis();
+    const today = getDateFromMillis(now).startOf("day");
     const { state, tax, days } = settleInactivity(user, today);
     const lastSpinDay = getLastSpinDayUtc(state);
     const hiddenText = lastSpinDay === null
@@ -370,6 +458,7 @@ ${state.coins}${amount >= 0 ? `+${amount}` : amount} -> ${coins}`,
     await ctx.reply(
       [
         locales.yourBalance(state.coins),
+        locales.slotLimits(getSlotLimits(user, now, policy)),
         days > 0 ? locales.bankTax(tax, days).trim() : "",
         hiddenText,
       ].filter(Boolean).join("\n"),

@@ -5,7 +5,7 @@ import type { UserState } from "./types.ts";
 
 export const getLastSpinDayUtc = (user: UserState): number | null => {
   if (user.lastSpinDayUtc !== undefined) return user.lastSpinDayUtc;
-  if (user.attemptCount > 0) return user.lastDayUtc;
+  if ((user.attemptCount ?? 0) > 0) return user.lastDayUtc ?? null;
   return null;
 };
 
@@ -17,7 +17,10 @@ export const settleInactivity = (
   const todayMillis = today.toMillis();
   const lastSpinDay = getLastSpinDayUtc(user);
   const idleSince = lastSpinDay ?? todayMillis;
-  const settledThrough = Math.max(idleSince, user.lastTaxDayUtc ?? user.lastDayUtc);
+  const settledThrough = Math.max(
+    idleSince,
+    user.lastTaxDayUtc ?? user.lastDayUtc ?? idleSince,
+  );
   const days = Math.max(0, getDaysBetween(today, getDateFromMillis(settledThrough)));
   const totalIdleDays = getDaysBetween(today, getDateFromMillis(idleSince));
 

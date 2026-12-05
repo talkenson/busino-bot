@@ -1,6 +1,11 @@
 import { getRandomFromArray, getSafeNumber, plural } from "./utils.ts";
 import { round } from "./generators/utils.ts";
 import { DAYS_OF_INACTIVITY_TO_HIDE_IN_TOP } from "../constants.ts";
+import { getDateFromMillis } from "./dayMath.ts";
+import type { SlotLimits, SlotQuotaPolicy } from "./slotQuota.ts";
+
+const formatGameTime = (timestamp: number) =>
+  getDateFromMillis(timestamp).toFormat("dd.LL 'в' HH:mm");
 
 export const locales = {
   horsesHelp() {
@@ -27,18 +32,29 @@ export const locales = {
     ]);
   },
 
-  attemptsLimit(limit: number) {
-    const pluralizedLimit = plural(limit, ["ставку", "ставки", "ставок"]);
-    const pluralizedTimes = plural(limit, ["раз", "раза", "раз"]);
+  attemptsLimit(limits: SlotLimits) {
+    return `Лимит круток исчерпан.\n${locales.slotLimits(limits)}`;
+  },
 
-    // "You have reached your attempts limit for today. Try again tomorrow!"
-    return (
-      getRandomFromArray([
-        `Лимит ставок на сегодня исчерпан (${limit} ${pluralizedLimit}). Попробуй завтра! 🤑`,
-        `Сегодня ты уже сделал ${limit} ${pluralizedLimit}. Попробуй завтра! 🤑`,
-        `Я понимаю, что золотая лихорадка в самом разгаре, но ты уже поставил ${limit} ${pluralizedTimes} сегодня. Попробуй завтра! 🤑`,
-      ]) + "\n<i>Не забывай, что обновление происходит в полночь</i>"
-    );
+  slotLimits(limits: SlotLimits) {
+    const windowReset = limits.windowResetsAt === null
+      ? "окно начнётся с первой крутки"
+      : `сброс ${formatGameTime(limits.windowResetsAt)}`;
+    const weekReset = limits.weekResetsAt === null
+      ? "новая неделя начнётся с первой крутки"
+      : `сброс ${formatGameTime(limits.weekResetsAt)}`;
+    const bonuses = limits.bonusRemaining > 0
+      ? `Бонусных круток — ${limits.bonusRemaining}.`
+      : "";
+    const next = limits.nextSpinAt === null
+      ? ""
+      : `Следующая крутка ${formatGameTime(limits.nextSpinAt)} (UTC+7).`;
+    return [
+      `Круток в окне — ${limits.windowRemaining} из ${limits.windowLimit} (${windowReset}).`,
+      `За неделю — ${limits.weekRemaining} из ${limits.weekLimit} (${weekReset}).`,
+      bonuses,
+      next,
+    ].filter(Boolean).join("\n");
   },
 
   notEnoughCoins(coins: number) {
@@ -141,14 +157,14 @@ export const locales = {
   },
 
   freespinQuote(code: string) {
-    return `\nℹ️ <i>Кстати, кто-то кроме тебя может применить подарочный код, для этого нужно отправить мне в личку \n<code>/redeem ${code}</code> (тык),\nи получить круточку бесплатно. \nКто же окажется самым быстрым?</i>`;
+    return `\nℹ️ <i>Кто-то может применить подарочный код в личке \n<code>/redeem ${code}</code> и получить бонусную крутку сверх лимита за 5 часов. Она стоит столько же, сколько обычная крутка, расходует недельную квоту и действует 5 часов. Кто же окажется самым быстрым?</i>`;
   },
 
   freespinRedeemedQuote() {
     return `\n✅ <i>Тут был подарочный код, но он уже активирован! \nМожет повезет в следующий раз?</i>`;
   },
 
-  help(slotPrice: number) {
+  help(slotPrice: number, policy: SlotQuotaPolicy) {
     return [
       "Привет! Я чат-бот казино и готов рассказать тебе о правилах наших игр и функциях.",
       "",
@@ -162,8 +178,9 @@ export const locales = {
       "",
       `Каждая круточка стоит ${plural(slotPrice, ["монету", "монеты", "монет"], true)}.`,
       "",
-      "Каждый день доступно ровно 3 крутки. После того, как ты их использовал, тебе придется подождать до следующего дня, чтобы снова попробовать свою удачу.",
-      "Обновление происходит в 00:00. 🕛",
+      `Можно сделать до ${policy.windowLimit} круток за 5 часов и до ${policy.weekLimit} за 7 дней.`,
+      "Пятичасовое окно и недельный отсчёт начинаются с первой крутки. После истечения недельной квоты или общего сброса новая неделя начнётся со следующей крутки.",
+      "Редим даёт бонусную крутку сверх пятичасовой квоты. Она расходует недельную квоту и стоит столько же, сколько обычная.",
       "Кстати, иногда выпадают подарочные коды с круток других игроков, следи за чатом!",
       "",
       "💰 /top показывает рейтинг текущей группы, а /topall — рейтинг всех групп по лучшему балансу каждого игрока.",

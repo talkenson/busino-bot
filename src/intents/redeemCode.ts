@@ -1,5 +1,6 @@
 import { validate as uuidValidate } from "uuid";
 import { Bot, Context, Composer } from "grammy";
+import { DateTime } from "luxon";
 import {
   type Conversation,
   type ConversationFlavor,
@@ -7,7 +8,7 @@ import {
   createConversation,
 } from "@grammyjs/conversations";
 import { kv } from "../kv.ts";
-import { getCurrentDay, stripFirst } from "../helpers.ts";
+import { getDateFromMillis, stripFirst } from "../helpers.ts";
 import { getCodeKey, getUserKey } from "../kvKeyParts.ts";
 import type { UserState } from "../types.ts";
 import { ADMINS, CAPTCHA_ITEMS } from "../../constants.ts";
@@ -18,6 +19,8 @@ import { plural } from "../utils.ts";
 import { resolveCodegenTargetChat } from "../scopeUtils.ts";
 import { getLastSpinDayUtc, settleInactivity } from "../bankTax.ts";
 import { getRedeemJournalKey, type RedeemJournalEntry } from "../redeemJournal.ts";
+import { addSlotBonus, getSlotLimits, SLOT_WINDOW_HOURS } from "../slotQuota.ts";
+import { getSlotQuotaPolicy } from "../slotSettings.ts";
 
 export type Code =
   | {
@@ -51,11 +54,15 @@ const claimFreespin = async (codeText: string, chatId: number, userId: number) =
     }
     if (!hasPlayed(user)) return { status: "no_player" } as const;
 
-    const currentDay = getCurrentDay();
-    const today = currentDay.toMillis();
-    const isToday = today === user.lastDayUtc;
+    const { policy, checks } = await getSlotQuotaPolicy();
+    const redeemedAt = DateTime.now().toMillis();
+    const limits = getSlotLimits(user, redeemedAt, policy);
+    if (limits.weekRemaining === 0) {
+      return { status: "weekly_limit", limits } as const;
+    }
+
+    const currentDay = getDateFromMillis(redeemedAt).startOf("day");
     const { state } = settleInactivity(user, currentDay);
-    const redeemedAt = Date.now();
     const journalEntry: RedeemJournalEntry = {
       chatId,
       issuerId: code.issuedBy,
@@ -65,13 +72,11 @@ const claimFreespin = async (codeText: string, chatId: number, userId: number) =
     };
     const result = await kv
       .atomic()
-      .check(codeEntry, userEntry)
+      .check(codeEntry, userEntry, ...checks)
       .delete(codeKey)
       .set(userKey, {
         ...state,
-        extraAttempts: isToday ? (user.extraAttempts ?? 0) + 1 : 1,
-        lastDayUtc: today,
-        attemptCount: isToday ? user.attemptCount : 0,
+        slotQuota: addSlotBonus(state, redeemedAt, policy),
       } satisfies UserState)
       .set(getRedeemJournalKey(redeemedAt, codeText), journalEntry)
       .commit();
@@ -115,7 +120,7 @@ export default (bot: Bot) => {
 
     if (ctx.chat.type !== "private") {
       return await ctx.reply(
-        "Получить бесплатную крутку ты можешь отправив мне эту команду в личные сообщения 😄",
+        "Чтобы получить бонусную крутку, отправь эту команду мне в личку 😄",
         {
           reply_parameters: {
             message_id: ctx.message?.message_id,
@@ -164,6 +169,15 @@ export default (bot: Bot) => {
         return await ctx.reply(
           "Пока ты не сделаешь хотя бы одну крутку - ты не сможешь пользоваться чужими кодами 🥲",
         );
+      }
+
+      const { policy, now } = await conversation.external(async () => {
+        const { policy } = await getSlotQuotaPolicy();
+        return { policy, now: DateTime.now().toMillis() };
+      });
+      const limits = getSlotLimits(userState, now, policy);
+      if (limits.weekRemaining === 0) {
+        return await ctx.reply(locales.attemptsLimit(limits), { parse_mode: "HTML" });
       }
 
       let captchaPassed = false;
@@ -256,6 +270,9 @@ export default (bot: Bot) => {
       if (claim.status === "no_player") {
         return await ctx.reply("Сначала сыграй в группе, где выдали код.");
       }
+      if (claim.status === "weekly_limit") {
+        return await ctx.reply(locales.attemptsLimit(claim.limits), { parse_mode: "HTML" });
+      }
       if (claim.status === "retry") {
         return await ctx.reply(
           "Не удалось начислить крутку. Попробуй /redeem снова.",
@@ -271,7 +288,7 @@ export default (bot: Bot) => {
       }
 
       return await ctx.reply(
-        "У тебя есть ещё одна крутка в группе, где выдали код. Она действует до полуночи.",
+        `У тебя есть ещё одна крутка в группе, где выдали код. Она действует ${SLOT_WINDOW_HOURS} часов.`,
       );
     }
 

@@ -15,12 +15,9 @@ export const DENOKV_HOST = process.env.DENOKV_HOST ?? "http://localhost:4512";
 
 export const CURRENT_KEY = Bun.env.CURRENT_KEY ?? "busino-dev";
 
-export const ATTEMPTS_LIMIT = parseInt(Bun.env.ATTEMPTS_LIMIT || "3", 10);
-
-export const DICE_COST = 7;
 export const CASINO_DICE = "🎰";
 
-export const FREECODE_PROB = Number(Bun.env.FREECODE_PROB ?? 0.15);
+export const FREECODE_PROB = Number(Bun.env.FREECODE_PROB ?? 0.01);
 
 export const ADMINS = (Bun.env.ADMINS ?? "").split(",").filter((v) => v.length);
 
