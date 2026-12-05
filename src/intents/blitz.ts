@@ -1,4 +1,5 @@
 import { Bot, GrammyError, type Context } from "grammy";
+import type { KvKey } from "@deno/kv";
 import { ADMINS } from "../../constants.ts";
 import {
   BLITZ_DURATION_MS,
@@ -19,12 +20,23 @@ import { plural } from "../ruPlural.ts";
 import { getUpdateReceiptKey } from "../updateReceipt.ts";
 import {
   getBlitzForm,
+  getBlitzFormEntry,
   setBlitzFormOptions,
   setBlitzFormQuestion,
   startBlitzForm,
-  takeBlitzForm,
 } from "../blitzForm.ts";
 import { listBlitzGroupIds } from "../blitzGroups.ts";
+import {
+  claimBlitzQuestion,
+  enqueueFromBlitzForm,
+  finishBlitzQueueClaim,
+  peekBlitzQueue,
+  validateBlitzQueueQuestion,
+} from "../blitzQueue.ts";
+import {
+  BLITZ_MOSCOW_TIMES,
+  startBlitzBroadcastScheduler,
+} from "../blitzSchedule.ts";
 
 const durationSeconds = BLITZ_DURATION_MS / 1000;
 const prize = 10;
@@ -99,6 +111,10 @@ export const startBlitzScheduler = (bot: Bot) => {
   };
   void tick();
   setInterval(tick, 1000).unref();
+  startBlitzBroadcastScheduler(async (slot, now) => {
+    const result = await publishNextBlitz(bot, slot.receiptKey, now, bot.botInfo.id);
+    return result.status !== "busy";
+  });
 };
 
 const postBlitz = async (
@@ -106,8 +122,9 @@ const postBlitz = async (
   chatId: number,
   creatorId: number,
   question: BlitzQuestion,
-  receiptKey: ReturnType<typeof getUpdateReceiptKey>,
-): Promise<"posted" | "busy" | "failed"> => {
+  receiptKey: KvKey,
+  queueQuestionId: string,
+): Promise<"posted" | "already_posted" | "busy" | "failed" | "uncertain"> => {
   try {
     const reserved = await reserveBlitz(
       chatId,
@@ -115,7 +132,9 @@ const postBlitz = async (
       question,
       [...receiptKey, chatId],
       Date.now(),
+      queueQuestionId,
     );
+    if (reserved.status === "already_posted") return "already_posted";
     if (reserved.status !== "reserved") return "busy";
 
     let sending = false;
@@ -140,13 +159,65 @@ const postBlitz = async (
       });
       return "failed";
     } catch (error) {
-      if (!sending || error instanceof GrammyError) await cancelBlitzDraft(reserved.id);
+      if (sending && !(error instanceof GrammyError)) {
+        console.error("Could not confirm blitz delivery to chat", chatId, error);
+        return "uncertain";
+      }
+      await cancelBlitzDraft(reserved.id);
       throw error;
     }
   } catch (error) {
     console.error("Could not post blitz in chat", chatId, error);
     return "failed";
   }
+};
+
+export const publishNextBlitz = async (
+  bot: Bot,
+  receiptKey: KvKey,
+  now: number,
+  fallbackCreatorId: number,
+) => {
+  const groups = await listBlitzGroupIds();
+  if (groups.length === 0) return { status: "no_groups" } as const;
+
+  const claim = await claimBlitzQuestion(receiptKey, now);
+  if (claim.status !== "claimed") return claim;
+
+  const question: BlitzQuestion = { ...claim.question, prize };
+  const creatorId = claim.authorId ?? fallbackCreatorId;
+  const outcomes = [];
+  try {
+    for (let offset = 0; offset < groups.length; offset += 8) {
+      const batch = await Promise.all(groups.slice(offset, offset + 8).map((chatId) =>
+        postBlitz(bot, chatId, creatorId, question, receiptKey, claim.id)
+      ));
+      outcomes.push(...batch);
+    }
+  } finally {
+    await finishBlitzQueueClaim(
+      claim.id,
+      claim.token,
+      outcomes.some((status) =>
+        status === "posted" || status === "already_posted" || status === "uncertain"
+      ),
+    );
+  }
+
+  const posted = outcomes.filter((status) => status === "posted").length;
+  const alreadyPosted = outcomes.filter((status) => status === "already_posted").length;
+  const busy = outcomes.filter((status) => status === "busy").length;
+  const uncertain = outcomes.filter((status) => status === "uncertain").length;
+  const failed = outcomes.length - posted - alreadyPosted - busy - uncertain;
+  return {
+    status: "published",
+    posted,
+    alreadyPosted,
+    busy,
+    uncertain,
+    failed,
+    targets: groups.length,
+  } as const;
 };
 
 const isAdmin = (ctx: Context) => ADMINS.includes(String(ctx.from?.id));
@@ -202,11 +273,16 @@ export default (bot: Bot) => {
     if (options.some((option) => form.question.length + option.length > maxQuizTextLength)) {
       return await ctx.reply("Сократи варианты, чтобы ответ поместился вместе с вопросом.");
     }
+    try {
+      validateBlitzQueueQuestion({ question: form.question, options, correctIndex: 0 });
+    } catch (error) {
+      return await ctx.reply(error instanceof Error ? error.message : "Проверь варианты ответа.");
+    }
     const updated = await setBlitzFormOptions(ctx.from.id, form.id, options);
     if (updated?.status !== "answer") return;
 
     return await ctx.reply(
-      "Нажми на правильный вариант. После выбора бот сразу разошлёт вопрос по группам.",
+      "Нажми на правильный вариант, чтобы сохранить вопрос в очереди.",
       {
         reply_markup: { inline_keyboard: updated.options.map((label, option) => [{
           text: label,
@@ -222,51 +298,77 @@ export default (bot: Bot) => {
     }
 
     const [, id, choice] = ctx.match;
-    const draft = await getBlitzForm(ctx.from.id);
+    const form = await getBlitzFormEntry(ctx.from.id);
+    const draft = form.value;
     if (draft?.status !== "answer" || draft.id !== id) {
       return await ctx.answerCallbackQuery({ text: "Этот вопрос уже подтверждён или заменён." });
     }
-
-    const groups = await listBlitzGroupIds();
-    if (groups.length === 0) {
-      return await ctx.answerCallbackQuery({ text: "Бот пока не знает игровых групп." });
+    const correctIndex = Number(choice);
+    if (!Number.isSafeInteger(correctIndex) || correctIndex >= draft.options.length) {
+      return await ctx.answerCallbackQuery({ text: "Этот вариант уже недоступен." });
     }
 
-    const form = await takeBlitzForm(ctx.from.id, id, Number(choice));
-    if (!form) return await ctx.answerCallbackQuery({ text: "Этот вариант уже недоступен." });
+    const status = await enqueueFromBlitzForm({
+      question: draft.question,
+      options: draft.options,
+      correctIndex,
+    }, form, ctx.from.id);
+    if (status === "stale") {
+      return await ctx.answerCallbackQuery({ text: "Этот черновик уже изменился." });
+    }
+    const duplicate = status === "duplicate";
     await ctx
-      .answerCallbackQuery({ text: "Подтвердили" })
-      .catch((error) => console.error("Could not confirm blitz selection", error));
-
-    const question: BlitzQuestion = {
-      question: form.question,
-      options: form.options,
-      correctIndex: form.correctIndex,
-      prize,
-    };
-    const receiptKey = getUpdateReceiptKey(ctx.me.id, ctx.update.update_id);
-    const outcomes = [];
-    for (let offset = 0; offset < groups.length; offset += 8) {
-      const batch = await Promise.all(groups.slice(offset, offset + 8).map((chatId) =>
-        postBlitz(bot, chatId, ctx.from.id, question, receiptKey)
-      ));
-      outcomes.push(...batch);
-    }
-
-    const posted = outcomes.filter((status) => status === "posted").length;
-    const busy = outcomes.filter((status) => status === "busy").length;
-    const failed = outcomes.length - posted - busy;
-    const summary = [
-      `Блиц открыт в ${posted} из ${groups.length} групп.`,
-      busy > 0 ? `Уже шёл блиц — ${busy}.` : "",
-      failed > 0 ? `Ошибка доставки — ${failed}.` : "",
-    ].filter(Boolean).join("\n");
+      .answerCallbackQuery({ text: duplicate ? "Вопрос уже был сохранён" : "Вопрос сохранён" })
+      .catch((error) => console.error("Could not confirm blitz question", error));
+    const summary = duplicate
+      ? "Такой вопрос уже есть в базе. /blitz_queue покажет следующий в очереди."
+      : "Вопрос сохранён в очереди. Блицы выходят по расписанию, /blitz_run запускает следующий вручную.";
     try {
       await ctx.editMessageText(summary, { reply_markup: { inline_keyboard: [] } });
     } catch (error) {
       console.error("Could not update blitz confirmation", error);
       await ctx.reply(summary);
     }
+  });
+
+  bot.command("blitz_queue", async (ctx) => {
+    if (!isAdmin(ctx) || ctx.chat.type !== "private") return;
+    const next = await peekBlitzQueue();
+    return await ctx.reply(next
+      ? `Следующий вопрос в очереди\n\n${next.question}\n\nРасписание — ${BLITZ_MOSCOW_TIMES.join(", ")} МСК. /blitz_run запускает блиц вручную.`
+      : "Очередь пуста. Добавь вопрос через /blitz или пакетным импортом.");
+  });
+
+  bot.command("blitz_run", async (ctx) => {
+    if (!isAdmin(ctx) || !ctx.from) return;
+    if (ctx.chat.type !== "private") {
+      return await ctx.reply("Запусти /blitz_run в личке с ботом.");
+    }
+
+    const result = await publishNextBlitz(
+      bot,
+      getUpdateReceiptKey(ctx.me.id, ctx.update.update_id),
+      Date.now(),
+      ctx.from.id,
+    );
+    if (result.status === "no_groups") {
+      return await ctx.reply("Бот пока не знает игровых групп.");
+    }
+    if (result.status === "duplicate") return;
+    if (result.status === "empty") return await ctx.reply("Очередь вопросов пуста.");
+    if (result.status === "busy") return await ctx.reply("Бот уже рассылает вопрос из очереди.");
+    const { posted, alreadyPosted, busy, uncertain, failed, targets } = result;
+    const summary = [
+      `Блиц открыт в ${posted} из ${targets} групп.`,
+      alreadyPosted > 0 ? `Уже получали этот вопрос — ${alreadyPosted}.` : "",
+      busy > 0 ? `Уже шёл блиц — ${busy}.` : "",
+      failed > 0 ? `Ошибка доставки — ${failed}.` : "",
+      uncertain > 0 ? `Доставка не подтверждена — ${uncertain}.` : "",
+      posted === 0 && alreadyPosted === 0 && uncertain === 0
+        ? "Вопрос остаётся первым в очереди."
+        : "",
+    ].filter(Boolean).join("\n");
+    return await ctx.reply(summary);
   });
 
   bot.callbackQuery(/^blitz:([0-9a-f-]{36}):(\d+)$/, async (ctx) => {

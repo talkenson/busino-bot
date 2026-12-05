@@ -35,6 +35,7 @@ type BlitzBase = BlitzQuestion & {
   chatId: number;
   creatorId: number;
   createdAt: number;
+  queueQuestionId?: string;
 };
 type PublishedBlitz = BlitzBase & {
   messageChatId: number;
@@ -56,6 +57,8 @@ type BlitzAnswer = {
 const questionKey = (id: string) => [`${CURRENT_KEY}-blitz`, id] as const;
 const activeKey = (chatId: number) =>
   [`${CURRENT_KEY}-blitz-chat`, chatId.toString(), "active"] as const;
+const publicationKey = (queueQuestionId: string, chatId: number) =>
+  [`${CURRENT_KEY}-blitz-publication`, queueQuestionId, chatId.toString()] as const;
 const pendingPrefix = [`${CURRENT_KEY}-blitz-pending`] as const;
 const pendingKey = (id: string) => [...pendingPrefix, id] as const;
 const fallbackKey = (id: string) => [`${CURRENT_KEY}-blitz-fallback`, id] as const;
@@ -85,10 +88,12 @@ export const reserveBlitz = async (
   question: BlitzQuestion,
   receiptKey: KvKey,
   now: number,
+  queueQuestionId?: string,
 ): Promise<
   | { status: "reserved"; id: string; chatId: number }
   | { status: "busy" }
   | { status: "duplicate" }
+  | { status: "already_posted" }
 > => {
   validateQuestion(question);
   const id = crypto.randomUUID();
@@ -98,6 +103,10 @@ export const reserveBlitz = async (
       activeKey(scope.chatId),
       receiptKey,
     ]);
+    const publication = queueQuestionId
+      ? await kv.get<boolean>(publicationKey(queueQuestionId, scope.chatId))
+      : undefined;
+    if (publication?.value) return { status: "already_posted" };
     if (receipt.value) return { status: "duplicate" };
     if (active.value !== null) return { status: "busy" };
 
@@ -108,15 +117,17 @@ export const reserveBlitz = async (
       chatId: scope.chatId,
       creatorId,
       createdAt: now,
+      queueQuestionId,
       status: "draft",
     };
-    const result = await kv.atomic()
+    const operation = kv.atomic()
       .check(active, receipt, ...scope.checks)
       .set(active.key, id)
       .set(receipt.key, true)
       .set(questionKey(id), blitz)
-      .set(pendingKey(id), true)
-      .commit();
+      .set(pendingKey(id), true);
+    if (publication) operation.check(publication);
+    const result = await operation.commit();
     if (result.ok) return { status: "reserved", id, chatId: scope.chatId };
   }
   throw new Error("Не удалось зарезервировать блиц. Повторите команду.");
@@ -142,7 +153,7 @@ export const openBlitz = async (
     if (visibleAt < blitz.createdAt - 1000 || visibleAt > blitz.createdAt + draftLifetime) {
       return false;
     }
-    const result = await kv.atomic()
+    const operation = kv.atomic()
       .check(entry, ...scope.checks)
       .set(entry.key, {
         ...blitz,
@@ -150,8 +161,11 @@ export const openBlitz = async (
         messageChatId,
         messageId,
         closesAt: visibleAt + BLITZ_DURATION_MS,
-      } satisfies Blitz)
-      .commit();
+      } satisfies Blitz);
+    if (blitz.queueQuestionId) {
+      operation.set(publicationKey(blitz.queueQuestionId, blitz.chatId), true);
+    }
+    const result = await operation.commit();
     if (result.ok) return true;
   }
   return false;

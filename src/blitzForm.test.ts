@@ -1,11 +1,12 @@
 import { describe, expect, it } from "bun:test";
 import {
   getBlitzForm,
+  getBlitzFormEntry,
   setBlitzFormOptions,
   setBlitzFormQuestion,
   startBlitzForm,
-  takeBlitzForm,
 } from "./blitzForm.ts";
+import { enqueueFromBlitzForm } from "./blitzQueue.ts";
 
 describe("blitz form", () => {
   it("moves through fresh steps and invalidates earlier buttons", async () => {
@@ -35,22 +36,14 @@ describe("blitz form", () => {
     if (answerStep?.status !== "answer") throw new Error("Expected answer step");
     expect(answerStep.id).not.toBe(optionsStep.id);
 
-    expect(await takeBlitzForm(adminId, optionsStep.id, 0)).toBeNull();
-    expect(await takeBlitzForm(adminId, answerStep.id, 2)).toBeNull();
-    expect(await getBlitzForm(adminId)).toEqual(answerStep);
-
+    const form = await getBlitzFormEntry(adminId);
+    if (!form.value) throw new Error("Expected an open form");
+    const question = { question: answerStep.question, options: answerStep.options };
     const [first, second] = await Promise.all([
-      takeBlitzForm(adminId, answerStep.id, 1),
-      takeBlitzForm(adminId, answerStep.id, 0),
+      enqueueFromBlitzForm({ ...question, correctIndex: 1 }, form),
+      enqueueFromBlitzForm({ ...question, correctIndex: 0 }, form),
     ]);
-    expect([first, second].filter(Boolean)).toHaveLength(1);
-    const taken = first ?? second;
-    expect(taken).toMatchObject({
-      id: answerStep.id,
-      question: "Сколько ног у двух лошадей?",
-      options: ["Четыре", "Восемь"],
-    });
-    expect([0, 1]).toContain(taken?.correctIndex);
+    expect([first, second].sort()).toEqual(["queued", "stale"]);
     expect(await getBlitzForm(adminId)).toBeNull();
   });
 

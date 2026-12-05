@@ -6,13 +6,6 @@ export type BlitzForm =
   | { id: string; status: "options"; question: string }
   | { id: string; status: "answer"; question: string; options: string[] };
 
-export type ReadyBlitzQuestion = {
-  id: string;
-  question: string;
-  options: string[];
-  correctIndex: number;
-};
-
 const formKey = (adminId: number) =>
   [CURRENT_KEY + "-blitz-form", adminId.toString()] as const;
 
@@ -21,9 +14,10 @@ export const startBlitzForm = async (adminId: number): Promise<void> => {
   await kv.set(formKey(adminId), form);
 };
 
-export const getBlitzForm = async (adminId: number): Promise<BlitzForm | null> => {
-  return (await kv.get<BlitzForm>(formKey(adminId))).value;
-};
+export const getBlitzFormEntry = (adminId: number) => kv.get<BlitzForm>(formKey(adminId));
+
+export const getBlitzForm = async (adminId: number): Promise<BlitzForm | null> =>
+  (await getBlitzFormEntry(adminId)).value;
 
 export const setBlitzFormQuestion = async (
   adminId: number,
@@ -64,33 +58,4 @@ export const setBlitzFormOptions = async (
   };
   const result = await kv.atomic().check(entry).set(key, form).commit();
   return result.ok ? form : null;
-};
-
-export const takeBlitzForm = async (
-  adminId: number,
-  id: string,
-  correctIndex: number,
-): Promise<ReadyBlitzQuestion | null> => {
-  const key = formKey(adminId);
-  const entry = await kv.get<BlitzForm>(key);
-  const form = entry.value;
-  if (
-    !form ||
-    form.id !== id ||
-    form.status !== "answer" ||
-    !Number.isSafeInteger(correctIndex) ||
-    correctIndex < 0 ||
-    correctIndex >= form.options.length
-  ) {
-    return null;
-  }
-
-  const result = await kv.atomic().check(entry).delete(key).commit();
-  if (!result.ok) return null;
-  return {
-    id: form.id,
-    question: form.question,
-    options: form.options,
-    correctIndex,
-  };
 };

@@ -36,6 +36,26 @@ const check = (scenario: string, database = "") => {
 };
 
 describe("blitz", () => {
+  it("remembers a published queue question per group across broadcast retries", () => {
+    check(`
+const queuedId = "queued-question";
+const first = await reserveBlitz(-201,999,question,["test-receipts",1],now,queuedId);
+assert.equal(first.status,"reserved");
+await openBlitz(first.id,-201,1,now);
+await recordBlitzAnswer(first.id,-201,11,"Player",1,now+1);
+await finishBlitz(first.id,now+BLITZ_DURATION_MS);
+await markBlitzPublished(first.id);
+const retry = await reserveBlitz(-201,999,question,["test-receipts",2],now+600000,queuedId);
+assert.equal(retry.status,"already_posted");
+assert.equal((await kv.get(getUserKey(-201,11))).value.coins,115);
+const another = await reserveBlitz(-202,999,question,["test-receipts",3],now+600000,queuedId);
+assert.equal(another.status,"reserved");
+await cancelBlitzDraft(another.id);
+const afterFailure = await reserveBlitz(-202,999,question,["test-receipts",4],now+600001,queuedId);
+assert.equal(afterFailure.status,"reserved");
+`);
+  });
+
   it("accepts only a first answer and awards once after forty seconds", () => {
     check(`
 const reserved = await reserve(-101, 1);
