@@ -1,10 +1,8 @@
 import { Bot } from "grammy";
-import { ATTEMPTS_LIMIT, CASINO_DICE, DICE_COST } from "../../constants.ts";
-import { getBankTax, getGasTax } from "../gasTax.ts";
+import { ATTEMPTS_LIMIT, CASINO_DICE } from "../../constants.ts";
+import { settleInactivity } from "../bankTax.ts";
 import {
   getCurrentDay,
-  getDateFromMillis,
-  getDaysBetween,
   getFreespinCode,
   getMaxFrequency,
   getPrize,
@@ -16,8 +14,64 @@ import { locales } from "../locales.ts";
 import type { UserState } from "../types.ts";
 import { linkFreespinCode } from "./redeemCode.ts";
 import { isMoreRollsAvailable, plural } from "../utils.ts";
-import { sendEvent } from "../report/reporter.ts";
 import { isGameChatType } from "../scopeUtils.ts";
+import { getSlotPrice } from "../slotPricing.ts";
+
+const playSlots = async (
+  chatId: number,
+  userId: number,
+  displayName: string,
+  values: number[],
+) => {
+  const key = getUserKey(chatId, userId);
+  const { price: fixedLoss } = await getSlotPrice();
+  const prize = getPrize(...getMaxFrequency(values));
+
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const entry = await kv.get<UserState>(key);
+    const currentDay = getCurrentDay();
+    const today = currentDay.toMillis();
+    const user = entry.value ?? initUserState(displayName, currentDay);
+    const isCurrentDay = today === user.lastDayUtc;
+    const attemptsLimit = ATTEMPTS_LIMIT + (user.extraAttempts ?? 0);
+
+    if (isCurrentDay && user.attemptCount >= attemptsLimit) {
+      return { status: "limit", attemptsLimit } as const;
+    }
+
+    const { state, tax, days } = settleInactivity(user, currentDay);
+    if (state.coins < fixedLoss) {
+      return { status: "not_enough_coins", fixedLoss } as const;
+    }
+
+    const nextUserState: UserState = {
+      ...state,
+      coins: state.coins + prize - fixedLoss,
+      lastDayUtc: today,
+      lastSpinDayUtc: today,
+      attemptCount: isCurrentDay ? user.attemptCount + 1 : 1,
+      extraAttempts: isCurrentDay ? user.extraAttempts : 0,
+    };
+
+    const result = await kv
+      .atomic()
+      .check(entry)
+      .set(key, nextUserState)
+      .commit();
+    if (result.ok) {
+      return {
+        status: "success",
+        nextUserState,
+        prize,
+        fixedLoss,
+        tax,
+        days,
+      } as const;
+    }
+  }
+
+  return { status: "retry" } as const;
+};
 
 export default (bot: Bot) =>
   bot.on(":dice", async (ctx) => {
@@ -41,118 +95,38 @@ export default (bot: Bot) =>
         await ctx.reply(locales.doNotCheat(), {
           reply_to_message_id: ctx.update.message?.message_id,
         });
-        await sendEvent({
-          event_type: "dice",
-          payload: {
-            type: "forwarded",
-            user_id: userId,
-            chat_id: ctx.chat?.id,
-            dice_value: value,
-          },
-        });
         return;
       }
-      const userState = await kv
-        .get<UserState>(getUserKey(ctx.chat.id, userId))
-        .then(
-          (state) =>
-            state.value ??
-            initUserState(
-              ctx.from?.username ||
-                ctx.from?.first_name ||
-                `User ID: ${userId}`,
-            ),
-        );
-
-      const currentDay = getCurrentDay();
-
-      const isCurrentDay = currentDay.toMillis() === userState.lastDayUtc;
-
-      const isAttemptsLimitReached =
-        userState.attemptCount >=
-          ATTEMPTS_LIMIT + (userState.extraAttempts ?? 0) && isCurrentDay;
-
-      if (isAttemptsLimitReached) {
-        await ctx.reply(
-          locales.attemptsLimit(
-            ATTEMPTS_LIMIT + (userState.extraAttempts ?? 0),
-          ),
-          {
-            reply_to_message_id: ctx.update.message?.message_id,
-            parse_mode: "HTML",
-          },
-        );
-        await sendEvent({
-          event_type: "dice",
-          payload: {
-            type: "attempts_limit_reached",
-            chat_id: ctx.chat.id,
-            user_id: userId,
-            dice_value: value,
-          },
+      const spin = await playSlots(
+        ctx.chat.id,
+        userId,
+        ctx.from?.username || ctx.from?.first_name || `User ID: ${userId}`,
+        values,
+      );
+      if (spin.status === "limit") {
+        await ctx.reply(locales.attemptsLimit(spin.attemptsLimit), {
+          reply_to_message_id: ctx.update.message?.message_id,
+          parse_mode: "HTML",
         });
         return;
       }
 
-      const isExtraAttempt =
-        isCurrentDay && userState.attemptCount >= ATTEMPTS_LIMIT;
-
-      const gas = getGasTax(DICE_COST);
-      const fixedLoss = isExtraAttempt ? 30 : DICE_COST + gas; // redeemomania
-      // isExtraAttempt ? gas + 2 : DICE_COST + gas  -- usual way
-      // 2 = service comission for every extra attempt
-
-      if (userState.coins < fixedLoss) {
-        await ctx.reply(locales.notEnoughCoins(fixedLoss), {
+      if (spin.status === "not_enough_coins") {
+        await ctx.reply(locales.notEnoughCoins(spin.fixedLoss), {
           reply_to_message_id: ctx.update.message?.message_id,
         });
-        await sendEvent({
-          event_type: "dice",
-          payload: {
-            type: "not_enough_coins",
-            chat_id: ctx.chat.id,
-            user_id: userId,
-            dice_value: value,
-            fixed_loss: fixedLoss,
-          },
-        });
         return;
       }
 
-      const [maxFrequent, maxFrequency, rolls] = getMaxFrequency(values);
-
-      const prize = getPrize(maxFrequent, maxFrequency, rolls, isExtraAttempt);
-      const isWin = prize - fixedLoss > 0;
-      const daysWithoutRolls = getDaysBetween(
-        currentDay,
-        getDateFromMillis(userState.lastDayUtc),
-      );
-      const attemptsCount = isCurrentDay ? userState.attemptCount + 1 : 1;
-
-      let tax = 0;
-      let taxText = "";
-
-      if (daysWithoutRolls > 0) {
-        let lastBalance = userState.coins;
-        for (let i = 0; i < daysWithoutRolls; i++) {
-          const mod = 1 + (daysWithoutRolls - i) * 0.04;
-          const currTax = getBankTax(lastBalance * mod);
-          tax += currTax;
-          lastBalance -= currTax;
-        }
-        taxText = locales.bankTax(tax, daysWithoutRolls);
+      if (spin.status === "retry") {
+        return await ctx.reply(
+          "Баланс обновился одновременно с круткой. Попробуй ещё раз.",
+        );
       }
 
-      const nextUserState: UserState = {
-        ...userState,
-        coins: userState.coins + prize - fixedLoss,
-        lastDayUtc: currentDay.toMillis(),
-        attemptCount: attemptsCount,
-        extraAttempts: isCurrentDay ? userState.extraAttempts : 0,
-      };
-
-      await kv.set(getUserKey(ctx.chat.id, userId), nextUserState);
-
+      const { nextUserState, prize, fixedLoss, tax, days } = spin;
+      const isWin = prize > fixedLoss;
+      const taxText = days > 0 ? locales.bankTax(tax, days) : "";
       const isNotPrivateChat = ctx.chat.type !== "private";
 
       const result = isWin
@@ -192,28 +166,11 @@ export default (bot: Bot) =>
             parse_mode: "HTML",
           });
 
-          linkFreespinCode(freespinCode, reply);
+          await linkFreespinCode(freespinCode, reply);
         } catch (error) {
           console.error("error on reply user", userId);
         }
       }
-
-      await sendEvent({
-        event_type: "dice",
-        payload: {
-          type: "success",
-          chat_id: ctx.chat.id,
-          user_id: userId,
-          dice_value: value,
-          is_win: isWin,
-          prize: prize,
-          fixed_loss: fixedLoss,
-          attempts_left: moreRolls,
-          is_extra_attempt: isExtraAttempt,
-          attemptsCount,
-          tax: tax,
-        },
-      });
 
       return;
     }

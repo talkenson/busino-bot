@@ -16,13 +16,21 @@ import { getDateFromMillis, getDaysBetween } from "./dayMath.ts";
 import type { Bot, CommandContext, Context } from "grammy";
 import { kv } from "./kv.ts";
 
-export const initUserState = (displayName: string): UserState => ({
-  displayName,
-  coins: 100,
-  lastDayUtc: getCurrentDay().toMillis(),
-  attemptCount: 0,
-  extraAttempts: 0,
-});
+export const initUserState = (
+  displayName: string,
+  currentDay = getCurrentDay(),
+): UserState => {
+  const day = currentDay.toMillis();
+  return {
+    displayName,
+    coins: 100,
+    lastSpinDayUtc: null,
+    lastTaxDayUtc: day,
+    lastDayUtc: day,
+    attemptCount: 0,
+    extraAttempts: 0,
+  };
+};
 
 export { getUserKey };
 
@@ -60,22 +68,15 @@ export const getUserStateSafe = async (ctx: CommandContext<Context>) => {
   const chatId = ctx.chat?.id;
   if (!id || !chatId) return;
 
-  let initialized = true;
-  const user = await kv.get<UserState>(getUserKey(chatId, id)).then((state) => {
-    initialized = false;
-    return (
-      state.value ??
-      initUserState(
-        ctx.from?.username || ctx.from?.first_name || `User ID: ${id}`,
-      )
-    );
-  });
+  const key = getUserKey(chatId, id);
+  const entry = await kv.get<UserState>(key);
+  if (entry.value) return entry.value;
 
-  if (!initialized) {
-    await kv.set(getUserKey(chatId, id), user);
-  }
-
-  return user;
+  const user = initUserState(
+    ctx.from?.username || ctx.from?.first_name || `User ID: ${id}`,
+  );
+  const initialized = await kv.atomic().check(entry).set(key, user).commit();
+  return initialized.ok ? user : (await kv.get<UserState>(key)).value;
 };
 
 export const getCurrentDay = () => {
@@ -116,18 +117,3 @@ export const isAdmin = async (
 
   return true;
 };
-
-if (import.meta.main) {
-  let sum = 0;
-
-  for (let i = 1; i < 65; i++) {
-    const values = [0, 2, 4].map((shift) => ((i - 1) >> shift) & 0b11);
-    const [maxFrequent, maxFrequency, rolls] = getMaxFrequency(values);
-    const res = getPrize(maxFrequent, maxFrequency, rolls, true) - 30;
-    console.log(i, values.toString(), "=", res);
-
-    sum += res;
-  }
-
-  console.log("sum", sum, sum / 64);
-}

@@ -1,4 +1,4 @@
-import { Bot } from "grammy";
+import { Bot, type CommandContext, type Context } from "grammy";
 import {
   getCurrentDay,
   getDateFromMillis,
@@ -8,7 +8,6 @@ import {
   initUserState,
   stripFirst,
 } from "../helpers.ts";
-import { syncUsers } from "../runnables/syncUsers.ts";
 import { locales } from "../locales.ts";
 import {
   ADMINS,
@@ -17,7 +16,6 @@ import {
 } from "../../constants.ts";
 import { collectList, kv } from "../kv.ts";
 import { formatUserToPlace } from "../utils.ts";
-import { sendEvent, sendEvents } from "../report/reporter.ts";
 import type { UserState } from "../types.ts";
 import {
   applyRunGetUserGroupChat,
@@ -25,7 +23,11 @@ import {
   isGameChatType,
   parseRunGetUserArgs,
   parseRunPayArgs,
+  parseUserStateKey,
 } from "../scopeUtils.ts";
+import { getSlotPrice, parseSlotPrice, setSlotPrice } from "../slotPricing.ts";
+import { getLastSpinDayUtc, settleInactivity } from "../bankTax.ts";
+import { formatRedeemAnalytics } from "../redeemJournal.ts";
 
 export default (bot: Bot) => {
   bot.command("run", async (ctx) => {
@@ -36,40 +38,52 @@ export default (bot: Bot) => {
     const isAdminUser = ADMINS.includes(userId.toString());
 
     if (!isAdminUser) {
-      await ctx.reply("У вас нет прав, доступно только владельцу бота", {
+      return await ctx.reply("У вас нет прав, доступно только владельцу бота", {
         reply_parameters: {
           message_id: ctx.message?.message_id,
         },
       });
-
-      await sendEvent({
-        event_type: "admin_command",
-        payload: {
-          type: "insufficient_permissions",
-          command: "not_admin",
-          calleeId: userId,
-        },
-      });
-      return;
     }
 
     const [action, ...args] = stripFirst(ctx.message.text).split(/\s+/);
 
-    if (action === "usersync") {
-      const count = await syncUsers();
-      await ctx.reply("Пользователи синхронизированы", {
-        reply_parameters: {
-          message_id: ctx.message?.message_id,
-        },
-      });
-      await sendEvent({
-        event_type: "admin_command",
-        payload: {
-          command: "usersync",
-          calleeId: userId,
-          count: count,
-        },
-      });
+    if (action === "price") {
+      const [input] = args;
+      if (args.length > 1) {
+        return await ctx.reply("/run price <цена или reset>");
+      }
+      if (input === "reset") {
+        await setSlotPrice(null);
+      } else if (input !== undefined) {
+        const price = parseSlotPrice(input);
+        if (price === undefined) {
+          return await ctx.reply("Цена должна быть целым числом больше нуля.");
+        }
+        await setSlotPrice(price);
+      }
+
+      const { price, source } = await getSlotPrice();
+      return await ctx.reply(
+        `Крутка в этом сезоне стоит ${price} (${source}) во всех группах.\n/run price <цена> меняет её, /run price reset возвращает настройку из .env.`,
+      );
+    } else if (action === "analytics") {
+      if (ctx.chat.type !== "private") {
+        return await ctx.reply("Открой /run analytics в личке с ботом.");
+      }
+      const [period, group] = args;
+      const days = period === undefined ? 7 : Number(period);
+      const chatId = group === undefined ? undefined : Number(group);
+      if (
+        args.length > 2 ||
+        (period !== undefined && !/^\d+$/.test(period)) ||
+        !Number.isSafeInteger(days) ||
+        days <= 0 ||
+        (group !== undefined &&
+          (!/^-[1-9]\d*$/.test(group) || !Number.isSafeInteger(chatId)))
+      ) {
+        return await ctx.reply("/run analytics [число дней] [id группы]");
+      }
+      return await ctx.reply(await formatRedeemAnalytics(days, chatId));
     } else if (action === "userinfo") {
       if (!ctx.message.reply_to_message) {
         await ctx.reply(
@@ -91,14 +105,6 @@ export default (bot: Bot) => {
           parse_mode: "HTML",
         },
       );
-      await sendEvent({
-        event_type: "admin_command",
-        payload: {
-          command: "userinfo",
-          calleeId: userId,
-          requestedUserId: ctx.message.reply_to_message.from?.id ?? "unknown",
-        },
-      });
     } else if (action === "pay") {
       if (!ctx.chat) return;
       const payParsed = applyRunPayGroupChat(
@@ -113,44 +119,35 @@ export default (bot: Bot) => {
       }
       const { targetChatId, forUserId, amount } = payParsed;
 
-      const userState = await kv
-        .get<UserState>(getUserKey(targetChatId, forUserId))
-        .then(
-          (state) =>
-            state.value ??
-            initUserState(
-              ctx.from?.username ||
-                ctx.from?.first_name ||
-                `User ID: ${forUserId}`,
-            ),
+      const key = getUserKey(targetChatId, forUserId);
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const entry = await kv.get<UserState>(key);
+        const currentDay = getCurrentDay();
+        const user = entry.value ?? initUserState(
+          ctx.from?.username || ctx.from?.first_name || `User ID: ${forUserId}`,
+          currentDay,
+        );
+        const { state } = settleInactivity(user, currentDay);
+        const coins = state.coins + amount;
+        const result = await kv
+          .atomic()
+          .check(entry)
+          .set(key, { ...state, coins })
+          .commit();
+        if (!result.ok) continue;
+
+        await ctx.reply(
+          `Баланс юзера ${state.displayName} (${forUserId}) \n\
+${state.coins}${amount >= 0 ? `+${amount}` : amount} -> ${coins}`,
+          { reply_parameters: { message_id: ctx.message.message_id } },
         );
 
-      const nextUserState: UserState = {
-        ...userState,
-        coins: userState.coins + amount,
-      };
+        return;
+      }
 
-      await kv.set(getUserKey(targetChatId, forUserId), nextUserState);
-
-      await ctx.reply(
-        `Баланс юзера ${userState.displayName} (${forUserId}) \n\
-${userState.coins}${amount >= 0 ? `+${amount}` : amount} -> ${nextUserState.coins}`,
-        {
-          reply_parameters: {
-            message_id: ctx.message?.message_id,
-          },
-        },
+      return await ctx.reply(
+        "Баланс меняется одновременно с начислением. Попробуй ещё раз.",
       );
-
-      await sendEvent({
-        event_type: "admin_command",
-        payload: {
-          command: "pay",
-          calleeId: userId,
-          amount,
-          forUserId: forUserId,
-        },
-      });
     } else if (action === "getUser") {
       if (!ctx.chat) return;
       const getParsed = applyRunGetUserGroupChat(
@@ -175,7 +172,8 @@ ${userState.coins}${amount >= 0 ? `+${amount}` : amount} -> ${nextUserState.coin
     } else {
       await ctx.reply(
         "available: \n\
-- usersync \n\
+- /run price [цена или reset] — цена крутки для всех групп \n\
+- /run analytics [дни] [id группы] — пары редимов за период, в личке \n\
 - userinfo (replied) \n\
 - pay: в группе — /run pay <user_id> <amount>; в личке — /run pay <group_chat_id> <user_id> <amount> \n\
 - getUser: в группе — /run getUser <user_id>; в личке — /run getUser <group_chat_id> <user_id>",
@@ -205,7 +203,8 @@ ${userState.coins}${amount >= 0 ? `+${amount}` : amount} -> ${nextUserState.coin
   });
 
   bot.command("help", async (ctx) => {
-    await ctx.reply(locales.help(), {
+    const { price } = await getSlotPrice();
+    await ctx.reply(locales.help(price), {
       reply_to_message_id: ctx.update.message?.message_id,
     });
   });
@@ -243,46 +242,59 @@ ${userState.coins}${amount >= 0 ? `+${amount}` : amount} -> ${nextUserState.coin
     await ctx.reply(`${JSON.stringify(renames, null, 2)}`);
   });
 
-  bot.command("top", async (ctx) => {
+  const showTop = async (ctx: CommandContext<Context>, global: boolean) => {
     if (!ctx.chat || !isGameChatType(ctx.chat.type)) {
       return;
     }
 
-    const users = kv.list<UserState>({ prefix: [CURRENT_KEY, ctx.chat.id.toString()] });
-
-    let limit = 15;
-
-    if (ctx.message) {
-      const [action] = stripFirst(ctx.message.text).split(/\s+/);
-      if (action === "full") {
-        limit = 0;
-      }
+    if (!global && ctx.chat.type === "private") {
+      await ctx.reply("Топ группы доступен в самой группе. Общий топ — /topall.");
+      return;
     }
 
-    type UserWithId = UserState & { id: string };
+    const prefix = global
+      ? [CURRENT_KEY]
+      : [CURRENT_KEY, ctx.chat.id.toString()];
+    const users = kv.list<UserState>({ prefix });
+    const full = ctx.match.trim().split(/\s+/)[0] === "full";
+    const today = getCurrentDay();
 
-    const usersTop: UserWithId[] = [];
+    const bestByUser = new Map<string, UserState>();
 
     const renames = Object.fromEntries(
-      (await collectList(["renames"])).map(({ key, value }) => [key[1], value]),
+      (await collectList<string>(["renames"])).map(({ key, value }) => [
+        key[1],
+        value,
+      ]),
     );
 
     for await (const user of users) {
+      const key = parseUserStateKey(user.key, CURRENT_KEY);
+      if (!key || !/^-[1-9]\d*$/.test(key.chatId)) continue;
+
+      const lastSpinDay = getLastSpinDayUtc(user.value);
       if (
-        getDaysBetween(
-          getCurrentDay(),
-          getDateFromMillis(user.value.lastDayUtc),
-        ) >= DAYS_OF_INACTIVITY_TO_HIDE_IN_TOP
+        lastSpinDay === null ||
+        !Number.isFinite(user.value.coins) ||
+        getDaysBetween(today, getDateFromMillis(lastSpinDay)) >=
+          DAYS_OF_INACTIVITY_TO_HIDE_IN_TOP
       ) {
         continue;
       }
-      usersTop.push({
-        ...user.value,
-        displayName: renames[user.value.displayName] || user.value.displayName,
-        id: user.key[2]!.toString(),
+
+      const { state } = settleInactivity(user.value, today);
+      const previous = bestByUser.get(key.userId);
+      if (previous && previous.coins >= state.coins) continue;
+
+      bestByUser.set(key.userId, {
+        ...state,
+        displayName: Object.hasOwn(renames, state.displayName)
+          ? renames[state.displayName]
+          : state.displayName,
       });
     }
 
+    const usersTop = [...bestByUser.values()].sort((a, b) => b.coins - a.coins);
     if (usersTop.length === 0) {
       await ctx.reply(
         "Опа, в топе никого! Похоже никто не крутил последнее время!",
@@ -290,60 +302,51 @@ ${userState.coins}${amount >= 0 ? `+${amount}` : amount} -> ${nextUserState.coin
       return;
     }
 
-    usersTop.sort((a, b) => b.coins - a.coins);
-
-    let place = 0;
-    let lastBalance = usersTop[0].coins + 1;
-    let usersByPlace: [number, UserWithId[]][] = [];
-    for (
-      let i = 0;
-      i < usersTop.length && (place < limit || limit === 0);
-      i++
-    ) {
-      const user = usersTop[i];
-      if (user.coins < lastBalance) {
-        place++;
-        lastBalance = user.coins;
-        usersByPlace.push([usersByPlace.length + 1, []]);
+    const usersByPlace: UserState[][] = [];
+    for (const user of usersTop) {
+      const currentPlace = usersByPlace.at(-1);
+      if (currentPlace?.[0].coins === user.coins) {
+        currentPlace.push(user);
+      } else {
+        if (!full && usersByPlace.length === 15) break;
+        usersByPlace.push([user]);
       }
-      usersByPlace[place - 1][1].push(user);
     }
 
-    if (usersByPlace[0]) {
-      await sendEvents(
-        usersByPlace[0][1].map((user) => ({
-          event_type: "achievement",
-          payload: {
-            type: "first_place",
-            balance: user.coins,
-            chat_id: ctx.chat.id,
-            user_id: user.id,
-            createdAt: Date.now(),
-          },
-        })),
+    const lines = usersByPlace.flatMap((users, i) => {
+      const names = users.map((user) =>
+        formatUserToPlace(user, i === 0, !global)
       );
-    }
-
-    const topStrings = usersByPlace.map(([place, users], i) => {
-      const isFirstPlace = i === 0;
-      if (users.length === 1) {
-        return `${place}. ${formatUserToPlace(users[0], isFirstPlace)}`;
-      }
-      return `${place}.\n  - ${users.map((user) => formatUserToPlace(user, isFirstPlace)).join("\n  - ")}`;
+      const place = `${i + 1}.`;
+      return names.length === 1
+        ? [`${place} ${names[0]}`]
+        : [place, ...names.map((name) => `  - ${name}`)];
     });
 
-    await ctx.reply(
-      [
-        locales.topPlayers(),
-        ...topStrings,
-        limit === 0 ? "" : locales.topPlayersFull(),
-        locales.hiddenReminder(),
-      ].join("\n"),
-      {
-        reply_to_message_id: ctx.update.message?.message_id,
-      },
-    );
-  });
+    const title = global
+      ? "🏆 Топ всех групп по лучшему балансу"
+      : locales.topPlayers();
+    const command = global ? "/topall" : "/top";
+    if (!full) lines.push(`\n${command} full — показать всех`);
+    if (!global) lines.push(locales.hiddenReminder());
+
+    const replyOptions = {
+      reply_parameters: { message_id: ctx.msg.message_id },
+    };
+    let message = [title, ...lines].join("\n");
+    while (message.length > 4096) {
+      let end = message.lastIndexOf("\n", 4096);
+      if (end < 1) {
+        end = /[\uDC00-\uDFFF]/.test(message[4096]) ? 4095 : 4096;
+      }
+      await ctx.reply(message.slice(0, end), replyOptions);
+      message = message.slice(message[end] === "\n" ? end + 1 : end);
+    }
+    if (message) await ctx.reply(message, replyOptions);
+  };
+
+  bot.command("top", (ctx) => showTop(ctx, false));
+  bot.command("topall", (ctx) => showTop(ctx, true));
 
   bot.command("balance", async (ctx) => {
     const id = ctx.from?.id;
@@ -352,17 +355,24 @@ ${userState.coins}${amount >= 0 ? `+${amount}` : amount} -> ${nextUserState.coin
     }
 
     const user = await getUserStateSafe(ctx);
+    if (!user) return;
 
-    const isVisible =
-      user?.lastDayUtc &&
-      getDaysBetween(getCurrentDay(), getDateFromMillis(user.lastDayUtc)) <
-        DAYS_OF_INACTIVITY_TO_HIDE_IN_TOP;
+    const today = getCurrentDay();
+    const { state, tax, days } = settleInactivity(user, today);
+    const lastSpinDay = getLastSpinDayUtc(state);
+    const hiddenText = lastSpinDay === null
+      ? "Сыграй в слоты, чтобы попасть в топ."
+      : getDaysBetween(today, getDateFromMillis(lastSpinDay)) >=
+          DAYS_OF_INACTIVITY_TO_HIDE_IN_TOP
+        ? locales.yourBalanceHidden()
+        : "";
 
     await ctx.reply(
       [
-        locales.yourBalance(user!.coins),
-        isVisible ? "" : locales.yourBalanceHidden(),
-      ].join("\n"),
+        locales.yourBalance(state.coins),
+        days > 0 ? locales.bankTax(tax, days).trim() : "",
+        hiddenText,
+      ].filter(Boolean).join("\n"),
       {
         reply_to_message_id: ctx.update.message?.message_id,
         parse_mode: "HTML",

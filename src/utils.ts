@@ -31,8 +31,9 @@ export const isMoreRollsAvailable = (user: UserState) => {
 export const formatUserToPlace = (
   user: UserState,
   isFirstPlace: boolean = false,
+  showAttempts: boolean = true,
 ) => {
-  const moreRolls = isMoreRollsAvailable(user);
+  const moreRolls = showAttempts ? isMoreRollsAvailable(user) : 0;
   return (
     `${decorateName(user.displayName, user.coins, isFirstPlace ? "👑" : undefined)} - ${user.coins}` +
     (moreRolls > 0

@@ -1,5 +1,4 @@
 import { Bot } from "grammy";
-import { sendEvent } from "../report/reporter.ts";
 import {
   getChatDataKey,
   getChatSettingsKey,
@@ -42,30 +41,11 @@ export default (bot: Bot) => {
         },
       });
 
-      sendEvent({
-        event_type: "regchat",
-        payload: {
-          type: "success",
-          chat_id: ctx.chat.id,
-          name: ctx.chat.title,
-          username: ctx.chat.username,
-        },
-      });
     } catch (e) {
       console.error(e);
       await ctx.reply("Чат не зарегистрирован", {
         reply_parameters: {
           message_id: ctx.message?.message_id,
-        },
-      });
-      sendEvent({
-        event_type: "regchat",
-        payload: {
-          type: "error",
-          chat_id: ctx.chat.id,
-          name: ctx.chat.title,
-          username: ctx.chat.username,
-          error: e?.toString() || e || "Unknown error",
         },
       });
     }

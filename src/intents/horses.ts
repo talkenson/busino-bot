@@ -2,8 +2,9 @@ import { Bot } from "grammy";
 import { collectList, kv } from "../kv.ts";
 import {
   getCurrentDate,
+  getCurrentDay,
   getUserKey,
-  getUserStateSafe,
+  initUserState,
   stripFirst,
 } from "../helpers.ts";
 import {
@@ -22,16 +23,17 @@ import {
 import { renderFramesToGIF } from "../generators/renderFramesToGIF.ts";
 import { InputFile } from "grammy";
 import { locales } from "../locales.ts";
-import type { KvKey } from "@deno/kv";
+import type { KvEntryMaybe, KvKey } from "@deno/kv";
 import { isGameChatType } from "../scopeUtils.ts";
+import { settleInactivity } from "../bankTax.ts";
 
 export { createHorsesKey };
 
-const getHorsesBetsKey = (chatId: number) =>
-  createHorsesKey(chatId, "bet", getCurrentDate());
+const getHorsesBetsKey = (chatId: number, date = getCurrentDate()) =>
+  createHorsesKey(chatId, "bet", date);
 
-const getHorsesResultKey = (chatId: number) =>
-  createHorsesKey(chatId, "result", getCurrentDate());
+const getHorsesResultKey = (chatId: number, date = getCurrentDate()) =>
+  createHorsesKey(chatId, "result", date);
 
 const getHorsesBetByIDKey = (chatId: number, id: string) => [
   ...getHorsesBetsKey(chatId),
@@ -51,13 +53,13 @@ type HorseBet = {
 
 const HORSE_COUNT = 4;
 
-const getStakesAndKs = async (chatId: number) => {
+const getStakesAndKs = async (chatId: number, date = getCurrentDate()) => {
   const stakes = Object.fromEntries(
     Array.from({ length: HORSE_COUNT }, (_, i) => [i, 0]),
   );
 
   const bets: { key: KvKey; value: HorseBet }[] = await collectList(
-    getHorsesBetsKey(chatId),
+    getHorsesBetsKey(chatId, date),
   );
 
   console.log(stakes, bets);
@@ -83,14 +85,15 @@ const payoff = async (
   chatId: number,
   allStakes: { key: KvKey; value: HorseBet }[],
   ks: Koefs,
-  winId: number,
+  resultEntry: KvEntryMaybe<HorseResult>,
+  result: HorseResult,
 ) => {
   let paid = 0;
 
   const sum = allStakes.reduce((acc, v) => acc + v.value.amount, 0);
 
   const transactions = allStakes
-    .filter((stake) => stake.value.horseId === winId)
+    .filter((stake) => stake.value.horseId === result.winner)
     .map<{ to: number; amount: number }>((stake) => {
       const prize = Math.floor(stake.value.amount * ks[stake.value.horseId]);
       paid += prize;
@@ -111,50 +114,37 @@ const payoff = async (
     Object.fromEntries(userList.map((user) => [user, 0])),
   );
 
-  const userStates = await kv.getMany<UserState[]>(
-    userList.map((user) => getUserKey(chatId, user)),
-  );
-
-  const newUserStates: { key: KvKey; value: UserState }[] = userStates
-    .filter((state) => {
-      const user = state.key.at(-1);
-      if (!state.value || !user) {
-        return false;
-      }
-      return true;
-    })
-    .map((state) => {
-      const user = state.key.at(-1);
-      return {
-        key: state.key,
-        value: {
-          ...(state.value as UserState),
-          coins:
-            state.value!.coins +
-            (user ? batchedTx?.[user as unknown as number] : 0),
-        },
-      };
-    });
-
   const totalFee = sum - paid;
+  const currentDay = getCurrentDay();
 
-  const atom = kv.atomic();
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const userStates = await Promise.all(
+      userList.map((user) => kv.get<UserState>(getUserKey(chatId, user))),
+    );
 
-  newUserStates.forEach((newState) => {
-    atom.set(newState.key, newState.value);
-  });
-  allStakes.forEach((stake) => {
-    atom.delete(stake.key);
-  });
-  atom.sum(getCasinoHorseRevenueKey(chatId), BigInt(totalFee));
+    // Версия результата прочитана до списка ставок и защищает весь расчёт.
+    const atom = kv.atomic().check(resultEntry, ...userStates);
+    userStates.forEach((entry, index) => {
+      if (!entry.value) return;
+      const { state } = settleInactivity(entry.value, currentDay);
+      atom.set(entry.key, {
+        ...state,
+        coins: state.coins + batchedTx[userList[index]],
+      });
+    });
+    allStakes.forEach((stake) => atom.delete(stake.key));
+    atom.set(resultEntry.key, result);
+    atom.sum(getCasinoHorseRevenueKey(chatId), BigInt(totalFee));
 
-  const { ok } = await atom.commit();
-
-  if (!ok) {
-    console.error("Not Okey");
+    const { ok } = await atom.commit();
+    if (ok) return transactions;
+    const currentResult = await kv.get<HorseResult>(resultEntry.key);
+    if (currentResult.versionstamp !== resultEntry.versionstamp) return null;
   }
 
-  return transactions;
+  throw new Error(
+    "Не удалось рассчитать скачки из-за одновременных изменений баланса",
+  );
 };
 
 export default (bot: Bot) => {
@@ -167,28 +157,32 @@ export default (bot: Bot) => {
     if (!ADMINS.includes(userId.toString())) return;
 
     const chatId = ctx.chat.id;
+    const raceDay = getCurrentDay();
+    const resultEntry = await kv.get<HorseResult>(
+      getHorsesResultKey(chatId, raceDay),
+    );
 
-    ctx.reply("Активность запущена", {
+    await ctx.reply("Активность запущена", {
       reply_to_message_id: ctx.update.message?.message_id,
     });
 
-    const { individualStakes, ks } = await getStakesAndKs(chatId);
+    const { individualStakes, ks } = await getStakesAndKs(chatId, raceDay);
 
     const winner = genPlaces(HORSE_COUNT);
 
     const { buffers, height, width } = drawHorses(
       createSpeeds(HORSE_COUNT, winner),
     );
-    const gifBuffer = await renderFramesToGIF(buffers, { height, width });
-
-    await kv.set(getHorsesResultKey(chatId), {
-      winner: winner,
-      image: buffers.at(-1)!,
+    const txs = await payoff(chatId, individualStakes, ks, resultEntry, {
+      winner,
+      image: Uint8Array.from(buffers.at(-1)!),
     });
+    if (txs === null) {
+      return await ctx.reply("Эти ставки уже рассчитаны другим запуском скачек.");
+    }
 
+    const gifBuffer = await renderFramesToGIF(buffers, { height, width });
     await ctx.replyWithAnimation(new InputFile(gifBuffer, "horses.gif"));
-
-    const txs = await payoff(chatId, individualStakes, ks, winner);
 
     setTimeout(
       () =>
@@ -217,6 +211,9 @@ export default (bot: Bot) => {
     if (!ctx.chat || !isGameChatType(ctx.chat.type)) {
       return;
     }
+    if (ctx.chat.type === "private") {
+      return await ctx.reply("Скачки доступны в группе.");
+    }
 
     const chatId = ctx.chat.id;
 
@@ -242,56 +239,56 @@ export default (bot: Bot) => {
         );
       }
 
-      // const data = await kv.get<UserState>(getUserKey(ctx.from.id));
-
-      // if (!data || !data.value) {
-      //   return await ctx.reply(
-      //     "Мы с Вами знакомимся первый раз, я конечно запоминаю всех, но придется отправить это сообщение еще раз!",
-      //     {
-      //       reply_to_message_id: ctx.update.message?.message_id,
-      //     },
-      //   );
-      // }
-
-      const user = await getUserStateSafe(ctx);
-
-      const { coins } = user!;
-
-      if (!_amount) {
-        return await ctx.reply(`Вы не указали ставку (ваш баланс: ${coins})`, {
-          reply_to_message_id: ctx.update.message?.message_id,
-        });
-      }
+      const userKey = getUserKey(chatId, ctx.from.id);
+      const betKey = getHorsesBetByIDKey(chatId, crypto.randomUUID());
+      const currentDay = getCurrentDay();
       const amount = parseInt(_amount);
-      if (Number.isNaN(amount) || amount <= 0 || amount > coins) {
-        return await ctx.reply(
-          `Указана неверная ставка (ваш баланс: ${coins})`,
-          {
-            reply_to_message_id: ctx.update.message?.message_id,
-          },
-        );
+
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const entry = await kv.get<UserState>(userKey);
+        const initial =
+          entry.value ??
+          initUserState(
+            ctx.from.username || ctx.from.first_name || `User ID: ${ctx.from.id}`,
+            currentDay,
+          );
+        const { state: user } = settleInactivity(initial, currentDay);
+
+        if (!_amount) {
+          return await ctx.reply(
+            `Вы не указали ставку (ваш баланс: ${user.coins})`,
+            { reply_to_message_id: ctx.update.message?.message_id },
+          );
+        }
+        if (Number.isNaN(amount) || amount <= 0 || amount > user.coins) {
+          return await ctx.reply(
+            `Указана неверная ставка (ваш баланс: ${user.coins})`,
+            { reply_to_message_id: ctx.update.message?.message_id },
+          );
+        }
+
+        const { ok } = await kv
+          .atomic()
+          .check(entry)
+          .set(betKey, {
+            user: ctx.from.id,
+            amount,
+            horseId: horseId - 1,
+          } satisfies HorseBet)
+          .set(userKey, { ...user, coins: user.coins - amount })
+          .commit();
+
+        if (ok) {
+          return await ctx.reply(
+            `Вы поставили ${amount} на лошадь под номером ${horseId} на следующие скачки!`,
+            { reply_to_message_id: ctx.update.message?.message_id },
+          );
+        }
       }
-
-      const stakeId = crypto.randomUUID();
-
-      await kv
-        .atomic()
-        .set(getHorsesBetByIDKey(chatId, stakeId), {
-          user: ctx.from.id,
-          amount: amount,
-          horseId: horseId - 1,
-        } as HorseBet)
-        .set(getUserKey(chatId, ctx.from.id), {
-          ...user,
-          coins: user!.coins - amount,
-        })
-        .commit();
 
       return await ctx.reply(
-        `Вы поставили ${amount} на лошадь под номером ${horseId} на следующие скачки!`,
-        {
-          reply_to_message_id: ctx.update.message?.message_id,
-        },
+        "Баланс сейчас меняется. Попробуйте поставить ещё раз.",
+        { reply_to_message_id: ctx.update.message?.message_id },
       );
     } else if (action === "result") {
       const result = await kv.get<HorseResult>(getHorsesResultKey(chatId));

@@ -8,20 +8,16 @@ import {
 } from "@grammyjs/conversations";
 import { kv } from "../kv.ts";
 import { getCurrentDay, stripFirst } from "../helpers.ts";
-import { getUserKey } from "../kvKeyParts.ts";
+import { getCodeKey, getUserKey } from "../kvKeyParts.ts";
 import type { UserState } from "../types.ts";
-import {
-  ADMINS,
-  CAPTCHA_ITEMS,
-  DICE_COST,
-} from "../../constants.ts";
-import { getCodeKey } from "../kvKeyParts.ts";
-import type { InlineKeyboardButton, Message } from "grammy/types";
+import { ADMINS, CAPTCHA_ITEMS } from "../../constants.ts";
+import type { Message } from "grammy/types";
 import { locales } from "../locales.ts";
-import { sendEvent } from "../report/reporter.ts";
 import { createCaptcha } from "../challenges/captcha.ts";
 import { plural } from "../utils.ts";
 import { resolveCodegenTargetChat } from "../scopeUtils.ts";
+import { getLastSpinDayUtc, settleInactivity } from "../bankTax.ts";
+import { getRedeemJournalKey, type RedeemJournalEntry } from "../redeemJournal.ts";
 
 export type Code =
   | {
@@ -29,11 +25,62 @@ export type Code =
       issuedBy: number;
       issuedAt: number;
       messageId?: number;
-      chatId: number;
+      chatId?: number; // Коды, выпущенные до разделения групп, могли не иметь чата.
     }
   | {
       active: false;
     };
+
+const hasPlayed = (user: UserState | null): user is UserState =>
+  user !== null &&
+  (getLastSpinDayUtc(user) !== null || (user.extraAttempts ?? 0) > 0);
+
+const claimFreespin = async (codeText: string, chatId: number, userId: number) => {
+  const codeKey = getCodeKey(codeText);
+  const userKey = getUserKey(chatId, userId);
+
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const [codeEntry, userEntry] = await kv.getMany<[Code, UserState]>([
+      codeKey,
+      userKey,
+    ]);
+    const code = codeEntry.value;
+    const user = userEntry.value;
+    if (!code?.active || code.chatId !== chatId || code.issuedBy === userId) {
+      return { status: "unavailable" } as const;
+    }
+    if (!hasPlayed(user)) return { status: "no_player" } as const;
+
+    const currentDay = getCurrentDay();
+    const today = currentDay.toMillis();
+    const isToday = today === user.lastDayUtc;
+    const { state } = settleInactivity(user, currentDay);
+    const redeemedAt = Date.now();
+    const journalEntry: RedeemJournalEntry = {
+      chatId,
+      issuerId: code.issuedBy,
+      redeemerId: userId,
+      issuedAt: code.issuedAt,
+      redeemedAt,
+    };
+    const result = await kv
+      .atomic()
+      .check(codeEntry, userEntry)
+      .delete(codeKey)
+      .set(userKey, {
+        ...state,
+        extraAttempts: isToday ? (user.extraAttempts ?? 0) + 1 : 1,
+        lastDayUtc: today,
+        attemptCount: isToday ? user.attemptCount : 0,
+      } satisfies UserState)
+      .set(getRedeemJournalKey(redeemedAt, codeText), journalEntry)
+      .commit();
+
+    if (result.ok) return { status: "success", code } as const;
+  }
+
+  return { status: "retry" } as const;
+};
 
 export default (bot: Bot) => {
   bot.command("codegen", async (ctx) => {
@@ -60,17 +107,6 @@ export default (bot: Bot) => {
       chatId: target.targetChatId,
     } as Code);
 
-    await sendEvent({
-      event_type: "codegen",
-      payload: {
-        type: "command",
-        chat_id: target.targetChatId,
-        user_id: userId,
-        code_text: codeText,
-        issued_at: issueDate,
-      },
-    });
-
     return await ctx.reply(codeText);
   });
 
@@ -95,17 +131,6 @@ export default (bot: Bot) => {
     const codeText = ctx.message?.text.split(/\s+/)[1];
 
     if (!codeText || !uuidValidate(codeText)) {
-      await conversation.external(() =>
-        sendEvent({
-          event_type: "redeem",
-          payload: {
-            type: "invalid",
-            chat_id: ctx.chat!.id,
-            user_id: userId,
-            code_text: codeText,
-          },
-        }),
-      );
       return await ctx.reply(`Код недействителен`);
     }
 
@@ -120,19 +145,7 @@ export default (bot: Bot) => {
 
     if (code.active) {
       if (code.issuedBy === userId) {
-        ctx.reply("Упс, а вот свой код обналичить нельзя 🥲");
-        await conversation.external(() =>
-          sendEvent({
-            event_type: "redeem",
-            payload: {
-              type: "self_redeem",
-              chat_id: ctx.chat!.id,
-              user_id: userId,
-              code_text: codeText,
-            },
-          }),
-        );
-        return;
+        return await ctx.reply("Упс, а вот свой код обналичить нельзя 🥲");
       }
 
       if (!code.chatId) {
@@ -144,10 +157,10 @@ export default (bot: Bot) => {
       const userState = await conversation.external(() =>
         kv
           .get<UserState>(getUserKey(issueChatId, userId))
-          .then((state) => state.value ?? undefined),
+          .then((state) => state.value),
       );
 
-      if (!userState) {
+      if (!hasPlayed(userState)) {
         return await ctx.reply(
           "Пока ты не сделаешь хотя бы одну крутку - ты не сможешь пользоваться чужими кодами 🥲",
         );
@@ -225,117 +238,42 @@ export default (bot: Bot) => {
       if (captchaMessage)
         await ctx.api
           .deleteMessage(captchaMessage.chat.id, captchaMessage.message_id)
-          .catch();
+          .catch(() => {});
 
-      const repeatedCode = await conversation.external(() =>
-        kv.get<Code>(getCodeKey(codeText)).then(
-          (state): Code =>
-            state.value ?? {
-              active: false,
-            },
-        ),
+      if (!captchaPassed) {
+        return await ctx.reply("Увы, неверно. Сделайте /redeem снова");
+      }
+
+      const claim = await conversation.external(() =>
+        claimFreespin(codeText, issueChatId, userId),
       );
 
-      if (!repeatedCode.active) {
+      if (claim.status === "unavailable") {
         return await ctx.reply(
           "Ойй 😬, кажется пока кто-то решал капчу – кодик уже уплыл! 😜",
         );
       }
-
-      if (!captchaPassed) {
-        await conversation.external(() =>
-          sendEvent({
-            event_type: "redeem",
-            payload: {
-              type: "captcha_failed",
-              chat_id: ctx.chat!.id,
-              user_id: userId,
-              code_text: codeText,
-              captcha_pattern: captcha?.pattern,
-              captcha_target: captcha?.targetId,
-              captcha_items: captcha?.items,
-            },
-          }),
-        );
-
-        return await ctx.reply("Увы, неверно. Сделайте /redeem снова");
-      } else {
-        await conversation.external(() =>
-          sendEvent({
-            event_type: "redeem",
-            payload: {
-              type: "captcha_succeed",
-              chat_id: ctx.chat!.id,
-              user_id: userId,
-              code_text: codeText,
-              captcha_pattern: captcha?.pattern,
-              captcha_target: captcha?.targetId,
-              captcha_items: captcha?.items,
-            },
-          }),
+      if (claim.status === "no_player") {
+        return await ctx.reply("Сначала сыграй в группе, где выдали код.");
+      }
+      if (claim.status === "retry") {
+        return await ctx.reply(
+          "Не удалось начислить крутку. Попробуй /redeem снова.",
         );
       }
 
-      const currentDay = getCurrentDay();
-
-      const isCurrentDay = currentDay.toMillis() === userState.lastDayUtc;
-
-      const nextUserState: UserState = {
-        ...userState,
-        extraAttempts: isCurrentDay ? (userState?.extraAttempts ?? 0) + 1 : 1,
-        lastDayUtc: isCurrentDay ? userState.lastDayUtc : currentDay.toMillis(), // if today then today or today
-        attemptCount: isCurrentDay ? userState.attemptCount : 0,
-        // coins: userState.coins + DICE_COST,
-      };
-
-      await conversation.external(() =>
-        kv
-          .atomic()
-          .delete(getCodeKey(codeText))
-          .set(getUserKey(issueChatId, userId), nextUserState)
-          .commit(),
-      );
-
-      if (code.chatId && code.messageId) {
-        await bot.api.editMessageText(
-          code.chatId,
-          code.messageId,
-          locales.freespinRedeemedQuote(),
-          {
+      if (claim.code.messageId) {
+        await bot.api
+          .editMessageText(issueChatId, claim.code.messageId, locales.freespinRedeemedQuote(), {
             parse_mode: "HTML",
-          },
-        );
+          })
+          .catch((err) => console.error("Could not update the redeemed code message", err));
       }
-
-      await conversation.external(() =>
-        sendEvent({
-          event_type: "redeem",
-          payload: {
-            type: "success",
-            chat_id: ctx.chat!.id,
-            user_id: userId,
-            code_text: codeText,
-            redeem_interval: Date.now() - code.issuedAt,
-          },
-        }),
-      );
 
       return await ctx.reply(
-        `Вот это скорость! У вас теперь есть еще одна крутка, и она будет действовать до полуночи`,
+        "У тебя есть ещё одна крутка в группе, где выдали код. Она действует до полуночи.",
       );
     }
-
-    await conversation.external(() =>
-      sendEvent({
-        event_type: "redeem",
-        payload: {
-          type: "already_redeemed",
-          chat_id: ctx.chat!.id,
-          user_id: userId,
-          code_text: codeText,
-        },
-      }),
-    );
 
     return await ctx.reply("Сорри, этот код уже кто-то успел активировать 🤯");
   }
@@ -376,17 +314,6 @@ export const createFreespinCode = async (userId: number, chatId: number) => {
     chatId,
   } as Code);
 
-  await sendEvent({
-    event_type: "codegen",
-    payload: {
-      type: "freespin",
-      chat_id: chatId,
-      user_id: userId,
-      code_text: codeText,
-      issued_at: issueDate,
-    },
-  });
-
   return codeText;
 };
 
@@ -394,15 +321,14 @@ export const linkFreespinCode = async (
   code: string,
   message: Message.TextMessage,
 ) => {
-  const codeState = await kv
-    .get<Code>(getCodeKey(code))
-    .then((state) => state.value ?? undefined);
+  const entry = await kv.get<Code>(getCodeKey(code));
+  const codeState = entry.value;
 
-  if (!codeState || !codeState.active) return;
+  if (!codeState?.active || codeState.chatId !== message.chat.id) return;
 
-  await kv.set(getCodeKey(code), {
-    ...codeState,
-    messageId: message.message_id,
-    chatId: message.chat.id,
-  });
+  await kv
+    .atomic()
+    .check(entry)
+    .set(entry.key, { ...codeState, messageId: message.message_id })
+    .commit();
 };
