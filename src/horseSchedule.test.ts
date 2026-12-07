@@ -6,6 +6,7 @@ import { DateTime } from "luxon";
 import { Bot } from "grammy";
 import { kv } from "./src/kv.ts";
 import { getHorseKey } from "./src/kvKeyParts.ts";
+import { formatTelegramTime } from "./src/telegramTime.ts";
 import registerChatMigration from "./src/chatMigration.ts";
 const chats = [];
 const pools = new Map();
@@ -68,8 +69,14 @@ describe("horse schedule", () => {
 assert.equal(parseHorseTime("00:00"), 0);
 assert.equal(parseHorseTime("23:59"), 1439);
 for (const input of ["24:00","12:60","9:00","16:0"," 16:00","16:00x","-1:00"]) assert.equal(parseHorseTime(input), undefined);
-assert.equal(formatHorseSchedule(16 * 60), "16:00 UTC+7 · 12:00 МСК");
-assert.equal(formatHorseSchedule(30), "00:30 UTC+7 · 20:30 МСК");
+for (const [minutes, now, start] of [
+  [960, "2026-12-05T15:00:00", "2026-12-05T16:00:00"],
+  [960, "2026-12-05T16:00:59", "2026-12-05T16:00:00"],
+  [960, "2026-12-05T16:01:00", "2026-12-06T16:00:00"],
+  [30, "2026-12-05T23:59:00", "2026-12-06T00:30:00"],
+]) {
+  assert.equal(formatHorseSchedule(minutes, time(now)), formatTelegramTime(time(start), time(now)));
+}
 const minutes = [];
 for (let id = -1; id >= -30; id--) {
   const first = await getHorseSchedule(id);
@@ -116,7 +123,8 @@ await scheduler.tick(time("2026-12-05T15:50:00"));
 await scheduler.tick(time("2026-12-05T15:50:30"));
 assert.equal(messages.length, 1);
 assert.equal(messages[0].chat_id, -101);
-assert.ok(messages[0].text.includes("16:00 UTC+7"));
+assert.ok(messages[0].text.includes(formatTelegramTime(time("2026-12-05T16:00:00"), time("2026-12-05T15:50:00"))));
+assert.equal(messages[0].parse_mode, "HTML");
 await scheduler.tick(time("2026-12-05T15:59:59"));
 assert.equal(starts.length,0);
 await scheduler.tick(time("2026-12-05T16:00:00"));
@@ -140,6 +148,7 @@ const scheduler = createHorseScheduler(bot, async () => {});
 await scheduler.tick(time("2026-12-05T23:55:00"));
 await scheduler.tick(time("2026-12-05T23:55:30"));
 assert.equal(messages.length,1);
+assert.ok(messages[0].text.includes(formatTelegramTime(time("2026-12-06T00:05:00"), time("2026-12-05T23:55:00"))));
 assert.equal((await kv.get([...getHorseKey(-101,"schedule-reminder"),"2026-12-06"])).value, true);
 await scheduler.tick(time("2026-12-06T00:05:00"));
 await scheduler.idle();

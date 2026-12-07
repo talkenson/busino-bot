@@ -23,6 +23,8 @@ import { getGameChatScope } from "../chatMigration.ts";
 import { getUpdateReceiptKey } from "../updateReceipt.ts";
 import { createSeededRandom } from "../rng.ts";
 import { setHorseResultPublishDelay } from "../horseResultOutbox.ts";
+import { escapeHorseLabel, horseLabel } from "../horseNames.ts";
+import { settleDueHorseAuction } from "../horseAuction.ts";
 import {
   getHorsePool,
   getActiveHorsePoolKey,
@@ -47,9 +49,10 @@ const resultCaption = ({
   winner,
   bank,
   paid,
-}: Pick<HorseResult, "winner" | "bank" | "paid">) =>
+  horseNames,
+}: Pick<HorseResult, "winner" | "bank" | "paid" | "horseNames">) =>
   [
-    `Выиграла лошадь ${winner + 1}.`,
+    `Выиграла ${horseLabel(winner, horseNames)}.`,
     bank && paid === 0
       ? `На неё никто не поставил. Весь банк (${bank}) забирает бот.`
       : "",
@@ -67,6 +70,7 @@ export const runHorseRace = async (
   const seed = Number.parseInt(race.id.slice(0, 8), 16);
   const { buffers, height, width } = drawHorses(
     createSpeeds(HORSE_COUNT, winner, createSeededRandom(seed)),
+    race.horseNames,
   );
   const settled = await settleHorseRace(
     physicalChatId,
@@ -272,8 +276,9 @@ export default (bot: Bot) => {
         });
       }
     } else if (action === "info") {
+      await settleDueHorseAuction(physicalChatId);
       const { chatId } = await getGameChatScope(physicalChatId);
-      const [{ stakeCount, bank, ks, running }, { minutes }] = await Promise.all([
+      const [{ stakeCount, bank, ks, running, horseNames }, { minutes }] = await Promise.all([
         getHorsePool(physicalChatId),
         getHorseSchedule(chatId),
       ]);
@@ -283,7 +288,8 @@ export default (bot: Bot) => {
           running
             ? "<b>Забег начался. Ставки закрыты.</b>"
             : "<b>Приём ставок открыт.</b>",
-          `Ежедневный старт — ${formatHorseSchedule(minutes)}.`,
+          `Ближайший старт по расписанию — ${formatHorseSchedule(minutes)}.`,
+          horseNames?.map((_, horseId) => escapeHorseLabel(horseLabel(horseId, horseNames))).join("\n"),
           locales.stakesCreated(stakeCount),
           bank > 0 && `Банк — ${bank} монет.`,
           bank > 0 && locales.koefs(ks),
@@ -310,7 +316,7 @@ export default (bot: Bot) => {
 
       const { chatId } = await getGameChatScope(physicalChatId);
       const { minutes } = await getHorseSchedule(chatId);
-      return await ctx.reply(`Ежедневные скачки в этой группе — ${formatHorseSchedule(minutes)}.`);
+      return await ctx.reply(`Ближайшие скачки в этой группе — ${formatHorseSchedule(minutes)}.`, { parse_mode: "HTML" });
     } else if (action === "help") {
       return await ctx.reply(locales.horsesHelp(), {
         reply_to_message_id: ctx.update.message?.message_id,

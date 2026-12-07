@@ -19,7 +19,7 @@ import { plural } from "../utils.ts";
 import { resolveCodegenTargetChat } from "../scopeUtils.ts";
 import { getLastSpinDayUtc, settleInactivity } from "../bankTax.ts";
 import { getRedeemJournalKey, type RedeemJournalEntry } from "../redeemJournal.ts";
-import { addSlotBonus, getSlotLimits, SLOT_WINDOW_HOURS } from "../slotQuota.ts";
+import { getSlotLimits, redeemSlotWindow } from "../slotQuota.ts";
 import { getSlotQuotaPolicy } from "../slotSettings.ts";
 import { getGameChatScope } from "../chatMigration.ts";
 import { getUpdateReceiptKey } from "../updateReceipt.ts";
@@ -66,6 +66,8 @@ const claimFreespin = async (codeText: string, chatId: number, userId: number) =
 
     const currentDay = getDateFromMillis(redeemedAt).startOf("day");
     const { state } = settleInactivity(user, currentDay);
+    const { quota, restored } = redeemSlotWindow(state, redeemedAt, policy);
+    if (restored === 0) return { status: "window_full" } as const;
     const journalEntry: RedeemJournalEntry = {
       chatId: scope.chatId,
       issuerId: code.issuedBy,
@@ -79,12 +81,12 @@ const claimFreespin = async (codeText: string, chatId: number, userId: number) =
       .delete(codeKey)
       .set(userKey, {
         ...state,
-        slotQuota: addSlotBonus(state, redeemedAt, policy),
+        slotQuota: quota,
       } satisfies UserState)
       .set(getRedeemJournalKey(redeemedAt, codeText), journalEntry)
       .commit();
 
-    if (result.ok) return { status: "success", code } as const;
+    if (result.ok) return { status: "success", code, restored } as const;
   }
 
   return { status: "retry" } as const;
@@ -118,7 +120,7 @@ export default (bot: Bot) => {
 
     if (ctx.chat.type !== "private") {
       return await ctx.reply(
-        "Чтобы получить бонусную крутку, отправь эту команду мне в личку 😄",
+        "Чтобы восстановить пятичасовой лимит, отправь эту команду мне в личку 😄",
         {
           reply_parameters: {
             message_id: ctx.message?.message_id,
@@ -175,6 +177,9 @@ export default (bot: Bot) => {
       const limits = getSlotLimits(userState, now, policy);
       if (limits.weekRemaining === 0) {
         return await ctx.reply(locales.attemptsLimit(limits), { parse_mode: "HTML" });
+      }
+      if (limits.windowRemaining === limits.windowLimit) {
+        return await ctx.reply("Пятичасовой лимит уже полный. Код можно использовать позже.");
       }
 
       let captchaPassed = false;
@@ -270,9 +275,12 @@ export default (bot: Bot) => {
       if (claim.status === "weekly_limit") {
         return await ctx.reply(locales.attemptsLimit(claim.limits), { parse_mode: "HTML" });
       }
+      if (claim.status === "window_full") {
+        return await ctx.reply("Пятичасовой лимит уже полный. Код можно использовать позже.");
+      }
       if (claim.status === "retry") {
         return await ctx.reply(
-          "Не удалось начислить крутку. Попробуй /redeem снова.",
+          "Не удалось восстановить лимит. Попробуй /redeem снова.",
         );
       }
 
@@ -285,7 +293,7 @@ export default (bot: Bot) => {
       }
 
       return await ctx.reply(
-        `У тебя есть ещё одна крутка в группе, где выдали код. Она действует ${SLOT_WINDOW_HOURS} часов.`,
+        `В пятичасовом лимите группы восстановлено ${plural(claim.restored, ["крутка", "крутки", "круток"], true)}.`,
       );
     }
 

@@ -8,6 +8,7 @@ import horses, { runHorseRace } from "./src/intents/horses.ts";
 import channel from "./src/intents/channel.ts";
 import chat from "./src/intents/chat.ts";
 import runnables from "./src/intents/runnables.ts";
+import admin from "./src/intents/admin.ts";
 import registerChatMigration from "./src/chatMigration.ts";
 import { startHorseScheduler } from "./src/horseSchedule.ts";
 import { startHorseResultPublisher } from "./src/horseResultOutbox.ts";
@@ -15,10 +16,13 @@ import blitz, { startBlitzScheduler } from "./src/intents/blitz.ts";
 import registerBlitzGroups from "./src/blitzGroups.ts";
 import { kv } from "./src/kv.ts";
 import { createHealthCheck } from "./src/health.ts";
+import { startSlotResetMassGifts } from "./src/slotResetMassGift.ts";
+import horseAuction, { startHorseAuctionPublisher } from "./src/intents/horseAuction.ts";
 
 // init
 registerChatMigration(bot);
 registerBlitzGroups(bot);
+admin(bot);
 runnables(bot);
 chat(bot);
 channel(bot);
@@ -26,6 +30,7 @@ dice(bot);
 blitz(bot);
 redeemCode(bot);
 horses(bot);
+horseAuction(bot);
 // init end
 
 bot.errorHandler = (error) => {
@@ -41,6 +46,8 @@ const startSchedule = () => {
   });
   startHorseResultPublisher(bot);
   startBlitzScheduler(bot);
+  startSlotResetMassGifts();
+  startHorseAuctionPublisher(bot);
   ready = true;
 };
 

@@ -1,4 +1,4 @@
-import { CURRENT_KEY } from "../constants.ts";
+import { CURRENT_KEY, FREECODE_PROB } from "../constants.ts";
 import type { KvKey } from "@deno/kv";
 import { kv } from "./kv.ts";
 import {
@@ -8,8 +8,10 @@ import {
 } from "./slotQuota.ts";
 
 const priceKey = [`${CURRENT_KEY}-settings`, "slot-price"] as const;
+const redeemChanceKey = [`${CURRENT_KEY}-settings`, "redeem-chance"] as const;
 const quotaPolicyKey = [`${CURRENT_KEY}-settings`, "slot-quota-policy"] as const;
 const weekResetKey = [`${CURRENT_KEY}-settings`, "slot-week-reset"] as const;
+const allResetKey = [`${CURRENT_KEY}-settings`, "slot-all-reset"] as const;
 type QuotaSettings = Pick<SlotQuotaPolicy, "windowLimit" | "weekLimit">;
 
 export const parsePositiveInteger = (input: string): number | undefined => {
@@ -44,16 +46,23 @@ export const getSlotPrice = async () => {
     : { price: value, source: "из /run price" };
 };
 
+export const getRedeemChance = async () => {
+  const { value } = await kv.get<number>(redeemChanceKey);
+  return value ?? FREECODE_PROB;
+};
+
 export const getSlotQuotaPolicy = async () => {
-  const [settings, reset] = await kv.getMany<[QuotaSettings, boolean]>([
+  const [settings, reset, allReset] = await kv.getMany<[QuotaSettings, boolean, boolean]>([
     quotaPolicyKey,
     weekResetKey,
+    allResetKey,
   ]);
   const policy: SlotQuotaPolicy = {
     ...(settings.value ?? defaultPolicy),
     weekResetVersion: reset.versionstamp,
+    allResetVersion: allReset.versionstamp,
   };
-  return { policy, hasOverride: settings.value !== null, checks: [settings, reset] };
+  return { policy, hasOverride: settings.value !== null, checks: [settings, reset, allReset] };
 };
 
 const writeSetting = async (key: KvKey, value: unknown, receiptKey?: KvKey) => {
@@ -71,8 +80,14 @@ const writeSetting = async (key: KvKey, value: unknown, receiptKey?: KvKey) => {
 export const resetAllSlotWeeks = (receiptKey?: KvKey) =>
   writeSetting(weekResetKey, true, receiptKey);
 
+export const resetAllSlotQuotas = (receiptKey?: KvKey): Promise<boolean> =>
+  writeSetting(allResetKey, true, receiptKey);
+
 export const setSlotQuotaPolicy = (policy: QuotaSettings | null, receiptKey?: KvKey) =>
   writeSetting(quotaPolicyKey, policy, receiptKey);
 
 export const setSlotPrice = (price: number | null, receiptKey?: KvKey) =>
   writeSetting(priceKey, price, receiptKey);
+
+export const setRedeemChance = (probability: number, receiptKey?: KvKey) =>
+  writeSetting(redeemChanceKey, probability, receiptKey);

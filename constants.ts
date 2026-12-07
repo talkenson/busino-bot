@@ -17,9 +17,14 @@ export const CURRENT_KEY = Bun.env.CURRENT_KEY ?? "busino-dev";
 
 export const CASINO_DICE = "🎰";
 
-export const FREECODE_PROB = Number(Bun.env.FREECODE_PROB ?? 0.01);
+export const FREECODE_PROB = Number(Bun.env.FREECODE_PROB ?? 0.08);
 
-export const ADMINS = (Bun.env.ADMINS ?? "").split(",").filter((v) => v.length);
+const configuredAdmins = [...new Set((Bun.env.ADMINS ?? "").split(",").map((id) => id.trim()).filter(Boolean))];
+export const BOT_OWNER_ID = Bun.env.BOT_OWNER_ID?.trim() ||
+  (configuredAdmins.length === 1 ? configuredAdmins[0] : undefined);
+export const ADMINS = BOT_OWNER_ID && !configuredAdmins.includes(BOT_OWNER_ID)
+  ? [...configuredAdmins, BOT_OWNER_ID]
+  : configuredAdmins;
 
 export const CAPTCHA_ITEMS = Number(Bun.env.CAPTCHA_ITEMS ?? "5");
 

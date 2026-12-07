@@ -7,14 +7,15 @@ import {
   getUserKey,
   getUserStateSafe,
   initUserState,
-  stripFirst,
 } from "../helpers.ts";
 import { locales } from "../locales.ts";
 import {
   ADMINS,
+  BOT_OWNER_ID,
   CURRENT_KEY,
   DAYS_OF_INACTIVITY_TO_HIDE_IN_TOP,
 } from "../../constants.ts";
+import { formatAdminHelp } from "../adminHelp.ts";
 import { collectList, kv } from "../kv.ts";
 import { formatUserToPlace } from "../utils.ts";
 import type { UserState } from "../types.ts";
@@ -39,14 +40,16 @@ import { getLastSpinDayUtc, settleInactivity } from "../bankTax.ts";
 import { formatRedeemAnalytics } from "../redeemJournal.ts";
 import { getGameChatScope } from "../chatMigration.ts";
 import { getUpdateReceiptKey } from "../updateReceipt.ts";
+import registerLimits from "./limits.ts";
+import registerRename, { collectPersonalRenames } from "./rename.ts";
 
 export default (bot: Bot) => {
-  bot.command("run", async (ctx) => {
+  bot.command(["run", "admin"], async (ctx) => {
     const userId = ctx.from?.id;
 
     if (!userId || !ctx?.message?.message_id) return;
 
-    const isAdminUser = ADMINS.includes(userId.toString());
+    const isAdminUser = !ctx.message.sender_chat && ADMINS.includes(userId.toString());
 
     if (!isAdminUser) {
       return await ctx.reply("У вас нет прав, доступно только владельцу бота", {
@@ -56,10 +59,13 @@ export default (bot: Bot) => {
       });
     }
 
-    const [action, ...args] = stripFirst(ctx.message.text).split(/\s+/);
+    const [action, ...args] = ctx.match.trim().split(/\s+/);
     const receiptKey = getUpdateReceiptKey(ctx.me.id, ctx.update.update_id);
 
     if (action === "price") {
+      if (String(userId) !== BOT_OWNER_ID) {
+        return await ctx.reply("Цена крутки настраивается владельцем бота.");
+      }
       const [input] = args;
       if (args.length > 1) {
         return await ctx.reply("/run price <цена или reset>");
@@ -149,6 +155,7 @@ export default (bot: Bot) => {
         const limits = getSlotLimits({ ...entry.value, slotQuota }, now, policy);
         return await ctx.reply(
           `Сбросил ${scopeName} игроку ${forUserId} в группе ${targetChatId}.\n${locales.slotLimits(limits)}`,
+          { parse_mode: "HTML" },
         );
       }
 
@@ -266,22 +273,9 @@ ${state.coins}${amount >= 0 ? `+${amount}` : amount} -> ${coins}`,
         },
       });
     } else {
-      await ctx.reply(
-        "available: \n\
-- /run price [цена или reset] — цена крутки для всех групп \n\
-- /run limits [окно неделя или reset] — квоты всех групп \n\
-- /run resetweek — сброс недельной квоты всем группам сезона \n\
-- /run resetlimits [id группы в личке] <id игрока> [window|week|all] — сброс квоты игроку \n\
-- /run analytics [дни] [id группы] — пары редимов за период, в личке \n\
-- userinfo (replied) \n\
-- pay: в группе — /run pay <user_id> <amount>; в личке — /run pay <group_chat_id> <user_id> <amount> \n\
-- getUser: в группе — /run getUser <user_id>; в личке — /run getUser <group_chat_id> <user_id>",
-        {
-          reply_parameters: {
-            message_id: ctx.message?.message_id,
-          },
-        },
-      );
+      await ctx.reply(formatAdminHelp(String(userId) === BOT_OWNER_ID), {
+        reply_parameters: { message_id: ctx.message.message_id },
+      });
     }
 
     return;
@@ -311,28 +305,7 @@ ${state.coins}${amount >= 0 ? `+${amount}` : amount} -> ${coins}`,
     });
   });
 
-  bot.command("rename", async (ctx) => {
-    const id = ctx.from?.id;
-
-    if (!id || !ADMINS.includes(id.toString())) return;
-
-    const [oldName, newName] = ctx.message?.text?.split(" ", 3).slice(1) || [];
-    if (!oldName || !newName) {
-      await ctx.reply("... <old_name> <new_name/* to clear>");
-      return;
-    }
-
-    if (newName === "*") {
-      await kv.delete(["renames", oldName]);
-      await ctx.reply(`Renaming for ${oldName} cleared`);
-      return;
-    }
-
-    const key = ["renames", oldName];
-    await kv.set(key, newName);
-
-    await ctx.reply(`Renamed ${oldName} to ${newName}`);
-  });
+  registerRename(bot);
 
   bot.command("renames", async (ctx) => {
     const id = ctx.from?.id;
@@ -363,8 +336,9 @@ ${state.coins}${amount >= 0 ? `+${amount}` : amount} -> ${coins}`,
 
     const bestByUser = new Map<string, UserState>();
 
-    const [renameEntries, quotaSettings] = await Promise.all([
+    const [renameEntries, personalRenames, quotaSettings] = await Promise.all([
       collectList<string>(["renames"]),
+      collectPersonalRenames(),
       global ? undefined : getSlotQuotaPolicy(),
     ]);
     const renames = Object.fromEntries(renameEntries.map(({ key, value }) => [key[1], value]));
@@ -389,9 +363,9 @@ ${state.coins}${amount >= 0 ? `+${amount}` : amount} -> ${coins}`,
 
       bestByUser.set(key.userId, {
         ...state,
-        displayName: Object.hasOwn(renames, state.displayName)
+        displayName: personalRenames.get(key.userId) ?? (Object.hasOwn(renames, state.displayName)
           ? renames[state.displayName]
-          : state.displayName,
+          : state.displayName),
       });
     }
 
@@ -449,20 +423,7 @@ ${state.coins}${amount >= 0 ? `+${amount}` : amount} -> ${coins}`,
   bot.command("top", (ctx) => showTop(ctx, false));
   bot.command("topall", (ctx) => showTop(ctx, true));
 
-  bot.command("limit", async (ctx) => {
-    if (!ctx.chat || !isGameChatType(ctx.chat.type)) return;
-    const user = await getUserStateSafe(ctx);
-    if (!user) return;
-
-    const { policy } = await getSlotQuotaPolicy();
-    const limits = getSlotLimits(user, DateTime.now().toMillis(), policy);
-    await ctx.reply(locales.slotLimits(limits), {
-      reply_parameters: {
-        message_id: ctx.msg.message_id,
-        allow_sending_without_reply: true,
-      },
-    });
-  });
+  registerLimits(bot);
 
   bot.command("balance", async (ctx) => {
     const id = ctx.from?.id;

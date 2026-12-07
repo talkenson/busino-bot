@@ -4,6 +4,7 @@ export type SlotQuota = {
   weekStartedAt: number | null;
   weekUsed: number;
   weekResetVersion?: string | null;
+  allResetVersion?: string | null;
   bonusExpiresAt: number[];
 };
 

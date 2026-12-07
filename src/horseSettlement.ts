@@ -13,12 +13,14 @@ import { getGameChatScope } from "./chatMigration.ts";
 import { getUpdateReceiptKey } from "./updateReceipt.ts";
 import { genPlaces, getKs, type Koefs } from "./generators/horse_sequence.ts";
 import type { UserState } from "./types.ts";
+import { HORSE_COUNT, readHorseNames } from "./horseNames.ts";
+import { settleDueHorseAuction } from "./horseAuction.ts";
 import {
   createHorseResultOutbox,
   getHorseResultOutboxKey,
 } from "./horseResultOutbox.ts";
 
-export const HORSE_COUNT = 4;
+export { HORSE_COUNT } from "./horseNames.ts";
 
 export type HorseBet = { amount: number; horseId: number; user: number };
 export type HorseResult = {
@@ -26,6 +28,7 @@ export type HorseResult = {
   image: Uint8Array;
   bank?: number;
   paid?: number;
+  horseNames?: string[];
 };
 
 type Settlement = {
@@ -41,6 +44,7 @@ export type RunningRace = {
   winner: number;
   scheduledDay?: string;
   settlement?: Settlement;
+  horseNames?: string[];
 };
 export type HorseRace = { status: "open" } | RunningRace;
 type RunReceipt = { kind: "horse_run"; raceId: string };
@@ -132,6 +136,7 @@ export const startScheduledHorseRace = async (
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !DateTime.fromISO(date).isValid) {
     throw new Error("Invalid scheduled horse race date");
   }
+  await settleDueHorseAuction(physicalChatId);
 
   let firstRaceVersion: string | null | undefined;
   for (let attempt = 0; attempt < 5; attempt++) {
@@ -171,15 +176,17 @@ export const startScheduledHorseRace = async (
     // An empty pool does not consume that day's scheduled launch.
     if (!firstBet) return null;
 
+    const names = await readHorseNames(scope.chatId);
     const race: RunningRace = {
       status: "running",
       id: crypto.randomUUID(),
       winner: genPlaces(HORSE_COUNT),
       scheduledDay: date,
+      ...(names.horseNames ? { horseNames: names.horseNames } : {}),
     };
     const transaction = kv
       .atomic()
-      .check(entry, receipt, firstBet, ...scope.checks);
+      .check(entry, receipt, firstBet, ...scope.checks, ...names.checks);
     if (scheduleCheck) transaction.check(scheduleCheck);
     const result = await transaction
       .set(key, race)
@@ -211,11 +218,15 @@ export const getHorsePool = async (physicalChatId: number) => {
   }
   const frozen =
     race.value?.status === "running" ? race.value.settlement : undefined;
+  const horseNames = race.value?.status === "running"
+    ? race.value.horseNames
+    : (await readHorseNames(chatId)).horseNames;
   return {
     bank: frozen?.bank ?? bank,
     stakeCount: frozen?.stakeCount ?? stakeCount,
     ks: frozen?.ks ?? getKs(stakes),
     running: race.value?.status === "running",
+    horseNames,
   };
 };
 
@@ -224,6 +235,7 @@ export const startHorseRace = async (
   botId: number,
   updateId: number,
 ): Promise<RunningRace | null> => {
+  await settleDueHorseAuction(physicalChatId);
   const receiptKey = getUpdateReceiptKey(botId, updateId);
   let firstRaceVersion: string | null | undefined;
   for (let attempt = 0; attempt < 5; attempt++) {
@@ -246,14 +258,17 @@ export const startHorseRace = async (
     firstRaceVersion ??= entry.versionstamp;
 
     // An interrupted start keeps its original winner and frozen bank.
+    const names = running?.id ? undefined : await readHorseNames(scope.chatId);
     const race: RunningRace = running?.id
       ? running
       : {
           status: "running",
           id: crypto.randomUUID(),
           winner: running?.winner ?? genPlaces(HORSE_COUNT),
+          ...(names?.horseNames ? { horseNames: names.horseNames } : {}),
         };
     const atom = kv.atomic().check(entry, receipt, ...scope.checks);
+    if (names) atom.check(...names.checks);
     if (!running?.id) atom.set(key, race);
     const result = await atom
       .set(receiptKey, {
@@ -431,6 +446,7 @@ export const settleHorseRace = async (
       image: settlement.image,
       bank: settlement.bank,
       paid: settlement.paid,
+      ...(entry.value.horseNames ? { horseNames: entry.value.horseNames } : {}),
     };
     const committed = await kv
       .atomic()
@@ -442,6 +458,7 @@ export const settleHorseRace = async (
           entry.value.winner,
           settlement.bank,
           settlement.paid,
+          entry.value.horseNames,
         ),
       )
       .set(key, { status: "open" } satisfies HorseRace)

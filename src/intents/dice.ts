@@ -127,6 +127,7 @@ export default (bot: Bot) =>
     if (spin.status === "duplicate") return;
     if (spin.status === "limit") {
       return await ctx.reply(locales.attemptsLimit(spin.limits), {
+        parse_mode: "HTML",
         message_thread_id: thread,
         reply_parameters: replyToSlot,
       });
@@ -145,8 +146,9 @@ export default (bot: Bot) =>
     }
 
     const { canonicalChatId, nextUserState, prize, fixedLoss, limits, tax, days } = spin;
-    const jackpot = values.every((value) => value === 3);
-    const cleanSlot = inGroup && !jackpot && await isSlotCleanupEnabled(canonicalChatId);
+    const triple = values.every((value) => value === values[0]);
+    const jackpot = triple && values[0] === 3;
+    const cleanSlot = inGroup && !triple && await isSlotCleanupEnabled(canonicalChatId);
 
     const result = locales.slotResult(
       prize - fixedLoss,

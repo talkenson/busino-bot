@@ -14,6 +14,7 @@ export type SlotQuotaPolicy = {
   windowLimit: number;
   weekLimit: number;
   weekResetVersion?: string | null;
+  allResetVersion?: string | null;
 };
 
 const defaultPolicy: SlotQuotaPolicy = {
@@ -24,6 +25,8 @@ const defaultPolicy: SlotQuotaPolicy = {
 export type SlotLimits = {
   windowLimit: number;
   weekLimit: number;
+  windowUsed: number;
+  weekUsed: number;
   windowRemaining: number;
   weekRemaining: number;
   bonusRemaining: number;
@@ -38,6 +41,7 @@ const getQuota = (
   policy: SlotQuotaPolicy,
 ): SlotQuota => {
   const weekResetVersion = policy.weekResetVersion ?? null;
+  const allResetVersion = policy.allResetVersion ?? null;
   const saved = user.slotQuota;
   if (!saved) {
     const oldBonusExpiry = user.lastDayUtc === undefined
@@ -53,13 +57,15 @@ const getQuota = (
       weekStartedAt: null,
       weekUsed: 0,
       weekResetVersion,
+      allResetVersion,
       bonusExpiresAt: Array(remainingBonus).fill(oldBonusExpiry),
     };
   }
 
-  const windowActive = saved.windowStartedAt !== null &&
+  const sameAllReset = (saved.allResetVersion ?? null) === allResetVersion;
+  const windowActive = sameAllReset && saved.windowStartedAt !== null &&
     now < saved.windowStartedAt + windowMillis;
-  const weekActive = saved.weekStartedAt !== null &&
+  const weekActive = sameAllReset && saved.weekStartedAt !== null &&
     now < saved.weekStartedAt + weekMillis &&
     (saved.weekResetVersion ?? null) === weekResetVersion;
   return {
@@ -68,6 +74,7 @@ const getQuota = (
     weekStartedAt: weekActive ? saved.weekStartedAt : null,
     weekUsed: weekActive ? saved.weekUsed : 0,
     weekResetVersion,
+    allResetVersion,
     bonusExpiresAt: saved.bonusExpiresAt
       .filter((expiry) => expiry > now)
       .sort((a, b) => a - b),
@@ -102,6 +109,8 @@ const getLimits = (
   return {
     windowLimit: policy.windowLimit,
     weekLimit: policy.weekLimit,
+    windowUsed: quota.windowUsed,
+    weekUsed: quota.weekUsed,
     windowRemaining,
     weekRemaining,
     bonusRemaining: quota.bonusExpiresAt.length,
@@ -139,14 +148,17 @@ export const claimSlotAttempt = (
   return { ok: true, quota, limits: getLimits(quota, now, policy) };
 };
 
-export const addSlotBonus = (
+export const redeemSlotWindow = (
   user: UserState,
   now: number,
   policy = defaultPolicy,
-): SlotQuota => {
+): { quota: SlotQuota; restored: number } => {
   const quota = getQuota(user, now, policy);
-  quota.bonusExpiresAt.push(now + windowMillis);
-  return quota;
+  const remaining = Math.max(0, policy.windowLimit - quota.windowUsed);
+  const half = Math.ceil(policy.windowLimit / 2);
+  const target = remaining < half ? half : policy.windowLimit;
+  quota.windowUsed = policy.windowLimit - target;
+  return { quota, restored: target - remaining };
 };
 
 export const resetSlotQuota = (

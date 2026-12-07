@@ -1,9 +1,9 @@
 import { describe, expect, it } from "bun:test";
 import { DateTime } from "luxon";
 import {
-  addSlotBonus,
   claimSlotAttempt,
   getSlotLimits,
+  redeemSlotWindow,
   resetSlotQuota,
   SLOT_WEEK_LIMIT,
   SLOT_WINDOW_LIMIT,
@@ -81,21 +81,28 @@ describe("slot quota", () => {
   });
 
   it("spends regular attempts before bonuses and preserves individual expiry", () => {
-    const fresh = user(addSlotBonus(user(), monday));
+    const fresh = user({
+      ...resetSlotQuota(user(), monday, "all"),
+      bonusExpiresAt: [monday + 5 * hour],
+    });
     const state = spend(fresh, monday + hour);
     expect(state.slotQuota?.bonusExpiresAt).toEqual([monday + 5 * hour]);
     expect(state.slotQuota?.windowUsed).toBe(1);
     expect(state.slotQuota?.windowStartedAt).toBe(monday + hour);
-    const updated = user(addSlotBonus(state, monday + 2 * hour));
+    const updated = user({
+      ...state.slotQuota!,
+      bonusExpiresAt: [monday + 5 * hour, monday + 7 * hour],
+    });
     expect(getSlotLimits(updated, monday + 5 * hour).bonusRemaining).toBe(1);
     expect(getSlotLimits(updated, monday + 7 * hour).bonusRemaining).toBe(0);
     expect(fresh.slotQuota?.windowStartedAt).toBeNull();
   });
 
   it("uses the nearest-expiring bonus beyond the short quota and counts it weekly", () => {
-    const state = fullWindow();
-    const first = user(addSlotBonus(state, monday + hour));
-    const second = user(addSlotBonus(first, monday + 2 * hour));
+    const second = user({
+      ...fullWindow().slotQuota!,
+      bonusExpiresAt: [monday + 6 * hour, monday + 7 * hour],
+    });
     const result = claimSlotAttempt(second, monday + 3 * hour);
     expect(result.ok).toBe(true);
     if (!result.ok) return;
@@ -103,6 +110,33 @@ describe("slot quota", () => {
     expect(result.quota.bonusExpiresAt).toEqual([monday + 7 * hour]);
     expect(result.limits.weekRemaining).toBe(25);
     expect(second.slotQuota?.bonusExpiresAt).toHaveLength(2);
+  });
+
+  it("redeems the five-hour window to half or full without restarting either timer", () => {
+    const now = monday + hour;
+    for (const [remaining, target] of [[0, 3], [1, 3], [2, 3], [3, 6], [4, 6], [5, 6], [6, 6]]) {
+      const state = user({
+        ...fullWindow().slotQuota!,
+        windowUsed: 6 - remaining,
+        bonusExpiresAt: [monday + 2 * hour],
+      });
+      const { quota, restored } = redeemSlotWindow(state, now);
+      expect(restored).toBe(target - remaining);
+      expect(getSlotLimits(user(quota), now).windowRemaining).toBe(target);
+      expect(quota).toEqual({ ...state.slotQuota!, windowUsed: 6 - target });
+      expect(state.slotQuota!.windowUsed).toBe(6 - remaining);
+    }
+  });
+
+  it("uses the configured window and rounds its halfway point up", () => {
+    const state = fullWindow();
+    const policy = { windowLimit: 5, weekLimit: 32 };
+    const partial = redeemSlotWindow(state, monday, policy);
+    expect(partial.restored).toBe(3);
+    expect(getSlotLimits(user(partial.quota), monday, policy).windowRemaining).toBe(3);
+    const full = redeemSlotWindow(user(partial.quota), monday, policy);
+    expect(full.restored).toBe(2);
+    expect(getSlotLimits(user(full.quota), monday, policy).windowRemaining).toBe(5);
   });
 
   it("keeps a short window across the weekly reset and accounts for bonus expiry", () => {
@@ -191,6 +225,8 @@ describe("slot quota", () => {
     expect(claim.quota.windowUsed).toBe(7);
     expect(claim.quota.weekUsed).toBe(31);
     const lowered = getSlotLimits(state, monday, { windowLimit: 4, weekLimit: 20 });
+    expect(lowered.windowUsed).toBe(6);
+    expect(lowered.weekUsed).toBe(30);
     expect(lowered.windowRemaining).toBe(0);
     expect(lowered.weekRemaining).toBe(0);
     expect(lowered.nextSpinAt).toBe(monday + week);
@@ -219,7 +255,7 @@ describe("slot quota", () => {
     expect(getSlotLimits(original, monday + week - 1).weekRemaining).toBe(31);
     expect(getSlotLimits(original, monday + week).weekResetsAt).toBeNull();
     expect(getSlotLimits(original, later).weekResetsAt).toBeNull();
-    const bonus = user(addSlotBonus(original, later));
+    const bonus = user(redeemSlotWindow(original, later).quota);
     expect(bonus.slotQuota?.weekStartedAt).toBeNull();
     expect(bonus.slotQuota?.weekUsed).toBe(0);
     const renewed = spend(bonus, later + hour);
@@ -272,10 +308,10 @@ describe("slot quota", () => {
     expect(reset.windowRemaining).toBe(0);
     expect(reset.bonusRemaining).toBe(1);
     expect(reset.nextSpinAt).toBeNull();
-    const bonus = addSlotBonus(state, monday, policy);
+    const bonus = redeemSlotWindow(state, monday, policy).quota;
     expect(bonus.weekResetVersion).toBe("reset-1");
     expect(bonus.weekStartedAt).toBeNull();
-    expect(bonus.windowUsed).toBe(6);
+    expect(bonus.windowUsed).toBe(3);
     const result = claimSlotAttempt(state, monday, policy);
     expect(result.ok).toBe(true);
     if (!result.ok) return;
@@ -304,5 +340,60 @@ describe("slot quota", () => {
     expect(reset.weekResetVersion).toBe("reset-1");
     expect(reset.weekStartedAt).toBeNull();
     expect(reset.weekUsed).toBe(0);
+  });
+
+  it("reopens both windows once per full reset while preserving active bonuses", () => {
+    const saved = user({
+      ...fullWindow().slotQuota!,
+      weekUsed: 32,
+      bonusExpiresAt: [monday - 1, monday + 3 * hour],
+    });
+    const policy = { windowLimit: 6, weekLimit: 32, allResetVersion: "full-reset-1" };
+    const limits = getSlotLimits(saved, monday + hour, policy);
+    expect(limits.windowRemaining).toBe(6);
+    expect(limits.weekRemaining).toBe(32);
+    expect(limits.windowResetsAt).toBeNull();
+    expect(limits.weekResetsAt).toBeNull();
+    expect(limits.bonusRemaining).toBe(1);
+
+    const first = claimSlotAttempt(saved, monday + 2 * hour, policy);
+    expect(first.ok).toBe(true);
+    if (!first.ok) return;
+    expect(first.quota.windowStartedAt).toBe(monday + 2 * hour);
+    expect(first.quota.weekStartedAt).toBe(monday + 2 * hour);
+    expect(first.quota.allResetVersion).toBe("full-reset-1");
+    expect(first.quota.bonusExpiresAt).toEqual([monday + 3 * hour]);
+    const after = getSlotLimits(user(first.quota), monday + 2 * hour, policy);
+    expect(after.windowRemaining).toBe(5);
+    expect(after.weekRemaining).toBe(31);
+
+    const nextReset = getSlotLimits(user(first.quota), monday + 2 * hour, {
+      ...policy,
+      allResetVersion: "full-reset-2",
+    });
+    expect(nextReset.windowRemaining).toBe(6);
+    expect(nextReset.weekRemaining).toBe(32);
+    expect(saved.slotQuota?.windowUsed).toBe(6);
+    expect(saved.slotQuota?.weekUsed).toBe(32);
+  });
+
+  it("keeps legacy quotas until the first full reset", () => {
+    const old = user({
+      windowStartedAt: monday,
+      windowUsed: 4,
+      weekStartedAt: monday,
+      weekUsed: 19,
+      bonusExpiresAt: [],
+    });
+    const limits = getSlotLimits(old, monday, {
+      windowLimit: 6,
+      weekLimit: 32,
+      allResetVersion: null,
+    });
+    expect(limits.windowRemaining).toBe(2);
+    expect(limits.weekRemaining).toBe(13);
+    const normalized = resetSlotQuota(old, monday, "window");
+    expect(normalized.allResetVersion).toBeNull();
+    expect(normalized.weekUsed).toBe(19);
   });
 });

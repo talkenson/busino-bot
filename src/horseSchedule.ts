@@ -8,6 +8,7 @@ import {
   getGameChatScope,
 } from "./chatMigration.ts";
 import { getDateFromMillis } from "./dayMath.ts";
+import { formatTelegramTime } from "./telegramTime.ts";
 import {
   backfillActiveHorsePools,
   getHorsePool,
@@ -33,13 +34,10 @@ export const parseHorseTime = (input: string): number | undefined => {
   if (hours < 24 && minutes < 60) return hours * 60 + minutes;
 };
 
-export const formatHorseSchedule = (minutes: number): string => {
-  const hours = Math.floor(minutes / 60);
-  const minute = minutes % 60;
-  const moscowHour = (hours + 20) % 24;
-  const clock = (hour: number) =>
-    `${hour.toString().padStart(2, "0")}:${minute.toString().padStart(2, "0")}`;
-  return `${clock(hours)} UTC+7 · ${clock(moscowHour)} МСК`;
+export const formatHorseSchedule = (minutes: number, now = DateTime.now().toMillis()): string => {
+  const currentMinute = getDateFromMillis(now).startOf("minute");
+  const start = currentMinute.startOf("day").plus({ minutes });
+  return formatTelegramTime((start < currentMinute ? start.plus({ days: 1 }) : start).toMillis(), now);
 };
 
 export const getHorseSchedule = async (canonicalChatId: number) => {
@@ -99,16 +97,16 @@ export const createHorseScheduler = (
     });
   };
 
-  const remind = async (canonicalChatId: number, date: string, minutes: number) => {
+  const remind = async (canonicalChatId: number, target: DateTime, now: number) => {
     const physicalChatId = await getCurrentTelegramChatId(canonicalChatId);
     const scope = await getGameChatScope(physicalChatId);
-    const key = [...getHorseKey(scope.chatId, "schedule-reminder"), date] as const;
+    const key = [...getHorseKey(scope.chatId, "schedule-reminder"), target.toISODate()!] as const;
     const [receipt, schedule] = await kv.getMany<[boolean, number]>([
       key,
       scheduleKey(scope.chatId),
     ]);
     if (receipt.value !== null) return;
-    if ((schedule.value ?? defaultMinutes(scope.chatId)) !== minutes) return;
+    if ((schedule.value ?? defaultMinutes(scope.chatId)) !== target.hour * 60 + target.minute) return;
     const result = await kv.atomic()
       .check(receipt, schedule, ...scope.checks)
       .set(key, true)
@@ -117,7 +115,8 @@ export const createHorseScheduler = (
 
     await bot.api.sendMessage(
       physicalChatId,
-      `До скачек 10 минут. Старт в ${formatHorseSchedule(minutes)}. Ставки принимаются через /horse bet.`,
+      `Скачки начнутся ${formatTelegramTime(target.startOf("minute").toMillis(), now)}. Ставки принимаются через /horse bet.`,
+      { parse_mode: "HTML" },
     );
   };
 
@@ -151,7 +150,7 @@ export const createHorseScheduler = (
           } else if (minutes === reminderMinutes) {
             const pool = await getHorsePool(canonicalChatId);
             if (pool.bank > 0 && !pool.running) {
-              await remind(canonicalChatId, reminderTarget.toISODate()!, minutes);
+              await remind(canonicalChatId, reminderTarget, now);
             }
           }
         } catch (error) {

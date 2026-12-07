@@ -1,4 +1,4 @@
-import { ADMINS, CURRENT_KEY, FREECODE_PROB } from "../constants.ts";
+import { ADMINS, CURRENT_KEY } from "../constants.ts";
 import {
   STAKE_PRICE,
   STICKERS,
@@ -16,6 +16,7 @@ import { getDateFromMillis, getDaysBetween } from "./dayMath.ts";
 import type { Bot, CommandContext, Context } from "grammy";
 import { kv } from "./kv.ts";
 import { getGameChatScope } from "./chatMigration.ts";
+import { getRedeemChance } from "./slotSettings.ts";
 
 export const initUserState = (
   displayName: string,
@@ -41,7 +42,7 @@ export {
 };
 
 export const getFreespinCode = async (userId: number, chatId: number) => {
-  if (Math.random() < FREECODE_PROB) {
+  if (Math.random() < await getRedeemChance()) {
     const code = await createFreespinCode(userId, chatId);
     return code;
   }

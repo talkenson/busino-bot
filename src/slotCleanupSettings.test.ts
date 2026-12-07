@@ -10,11 +10,13 @@ import { kv } from "./src/kv.ts";
 import { getChatSettingsKey } from "./src/keys.ts";
 import registerMigration from "./src/chatMigration.ts";
 import registerChat from "./src/intents/chat.ts";
+import registerDice from "./src/intents/dice.ts";
 const bot = new Bot("123:test", {
   botInfo: { id: 123, is_bot: true, first_name: "Test", username: "test_bot" },
   client: { fetch: async () => { throw new Error("Unexpected network access"); } },
 });
 const replies = [];
+const deleted = [];
 let adminChecks = 0;
 bot.api.config.use(async (_previous, method, payload) => {
   if (method === "getChatAdministrators") {
@@ -28,10 +30,15 @@ bot.api.config.use(async (_previous, method, payload) => {
     replies.push(payload.text);
     return { ok: true, result: { message_id: replies.length, chat: { id: payload.chat_id }, text: payload.text } };
   }
+  if (method === "deleteMessage") {
+    deleted.push(payload.message_id);
+    return { ok: true, result: true };
+  }
   throw new Error("Unexpected API method " + method);
 });
 registerMigration(bot);
 registerChat(bot);
+registerDice(bot);
 let sequence = 0;
 const command = async (chatId, text, fromId = 22, extra = {}, updateId = ++sequence) => {
   await bot.handleUpdate({ update_id: updateId, message: {
@@ -46,7 +53,7 @@ const command = async (chatId, text, fromId = 22, extra = {}, updateId = ++seque
 
 const runScenario = (scenario: string, database = "") => {
   const result = Bun.spawnSync(
-    [process.execPath, "-e", setup + scenario + "\nkv.close();"],
+    [process.execPath, "--no-env-file", "-e", setup + scenario + "\nkv.close();"],
     {
       cwd: join(import.meta.dir, ".."),
       env: {
@@ -55,6 +62,10 @@ const runScenario = (scenario: string, database = "") => {
         DENOKV_HOST: database,
         CURRENT_KEY: "slot-cleanup-settings-test",
         IS_PRODUCTION: "false",
+        FREECODE_PROB: "0",
+        SLOT_WINDOW_LIMIT: "6",
+        SLOT_WEEK_LIMIT: "32",
+        SLOT_SPIN_PRICE: "9",
       },
     },
   );
@@ -63,6 +74,20 @@ const runScenario = (scenario: string, database = "") => {
 };
 
 describe("slot cleanup settings", () => {
+  it("keeps all four triples and cleans up a mixed result instead", () => {
+    runScenario(`
+await command(-101, "/slotcleanup on");
+for (const value of [1, 22, 43, 64, 2, 43, 64]) {
+  await command(-101, "", 33, { text: undefined, entities: undefined, dice: { emoji: "🎰", value } });
+}
+await Bun.sleep(25);
+assert.deepEqual(deleted, [6]);
+assert.equal(replies.filter(text => text.includes("777!")).length, 1);
+assert.ok(replies.at(-2).includes("Следующая крутка <tg-time"));
+assert.ok(replies.at(-1).includes("Следующая крутка <tg-time"));
+`);
+  });
+
   it("defaults to disabled and requires a named group administrator for changes", () => {
     runScenario(`
 await command(-101, "/slotcleanup", 33);

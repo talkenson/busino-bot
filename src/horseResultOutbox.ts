@@ -4,6 +4,7 @@ import type { KvKey } from "@deno/kv";
 import { CURRENT_KEY } from "../constants.ts";
 import { kv } from "./kv.ts";
 import { getHorseKey } from "./kvKeyParts.ts";
+import { escapeHorseLabel, horseLabel } from "./horseNames.ts";
 import { getCurrentTelegramChatId, getGameChatScope } from "./chatMigration.ts";
 
 const resultPrefix = [`${CURRENT_KEY}-horse-result-outbox`] as const;
@@ -16,6 +17,7 @@ export type HorseResultOutbox = {
   winner: number;
   bank: number;
   paid: number;
+  horseNames?: string[];
   dueAt: number;
   nextPart: number;
   leaseOwner: string | null;
@@ -31,10 +33,12 @@ export const createHorseResultOutbox = (
   winner: number,
   bank: number,
   paid: number,
+  horseNames?: string[],
 ): HorseResultOutbox => ({
   winner,
   bank,
   paid,
+  ...(horseNames ? { horseNames } : {}),
   dueAt: DateTime.now().toMillis() + 60_000,
   nextPart: 0,
   leaseOwner: null,
@@ -71,7 +75,7 @@ const resultParts = async (
   raceId: string,
   result: HorseResultOutbox,
 ): Promise<string[]> => {
-  const lines = [`Выиграла лошадь ${result.winner + 1}.`];
+  const lines = [`Выиграла ${escapeHorseLabel(horseLabel(result.winner, result.horseNames))}.`];
   if (result.paid > 0) {
     lines.push("<b>Поздравляем победителей!</b>");
     let position = 0;

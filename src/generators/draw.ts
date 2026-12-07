@@ -32,7 +32,16 @@ const roundedBox = (
   ctx.fill();
 };
 
-const drawTrack = (ctx: CanvasRenderingContext2D, count: number) => {
+const fitText = (ctx: CanvasRenderingContext2D, text: string, width: number) => {
+  if (ctx.measureText(text).width <= width) return text;
+  const characters = Array.from(text);
+  while (characters.length > 0 && ctx.measureText(`${characters.join("")}…`).width > width) {
+    characters.pop();
+  }
+  return `${characters.join("")}…`;
+};
+
+const drawTrack = (ctx: CanvasRenderingContext2D, count: number, horseNames?: string[]) => {
   const bottom = HEADER + count * LANE_HEIGHT;
   ctx.fillStyle = "#102d2c";
   ctx.fillRect(0, 0, WIDTH, bottom + FOOTER);
@@ -83,6 +92,12 @@ const drawTrack = (ctx: CanvasRenderingContext2D, count: number) => {
     ctx.textAlign = "center";
     ctx.font = "bold 22px Inconsolata";
     ctx.fillText(String(lane + 1), 49, y + 38);
+    if (horseNames?.[lane]) {
+      ctx.textAlign = "left";
+      ctx.font = "bold 15px Inconsolata";
+      ctx.fillStyle = "#f6edd8";
+      ctx.fillText(fitText(ctx, horseNames[lane], FINISH_X - 100), 80, y + 18);
+    }
   }
 
   // The runner's nose crosses this exact x-coordinate at 100%.
@@ -214,12 +229,12 @@ const drawHorse = (
   ctx.restore();
 };
 
-export const drawHorses = (series: number[][]) => {
+export const drawHorses = (series: number[][], horseNames?: string[]) => {
   const height = HEADER + series.length * LANE_HEIGHT + FOOTER;
   const canvas = createCanvas(WIDTH, height);
   const ctx = canvas.getContext("2d");
   const background = createCanvas(WIDTH, height);
-  drawTrack(background.getContext("2d"), series.length);
+  drawTrack(background.getContext("2d"), series.length, horseNames);
   const finishTimes = series.map(getFinishTime);
   const order = finishTimes
     .map((finish, id) => ({ finish, id }))
@@ -268,7 +283,11 @@ export const drawHorses = (series: number[][]) => {
     ctx.fillText(finished ? "ПОБЕДИТЕЛЬ" : "ЛИДИРУЕТ", 29, footerY + 27);
     ctx.font = "bold 25px Inconsolata";
     ctx.fillStyle = COLORS[(finished ? order[0].id : leader.id) % COLORS.length];
-    ctx.fillText(`ЛОШАДЬ №${(finished ? order[0].id : leader.id) + 1}`, 28, footerY + 55);
+    const leadingId = finished ? order[0].id : leader.id;
+    const leadingLabel = horseNames?.[leadingId]
+      ? `№${leadingId + 1} ${horseNames[leadingId]}`
+      : `ЛОШАДЬ №${leadingId + 1}`;
+    ctx.fillText(fitText(ctx, leadingLabel, 392), 28, footerY + 55);
 
     if (finished) {
       ctx.textAlign = "center";

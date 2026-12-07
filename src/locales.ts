@@ -1,12 +1,9 @@
 import { getRandomFromArray, getSafeNumber, plural } from "./utils.ts";
 import { round } from "./generators/utils.ts";
 import { DAYS_OF_INACTIVITY_TO_HIDE_IN_TOP } from "../constants.ts";
-import { getDateFromMillis } from "./dayMath.ts";
+import { formatTelegramTime } from "./telegramTime.ts";
 import type { SlotLimits, SlotQuotaPolicy } from "./slotQuota.ts";
 import { PAIR_BONUSES, STAKE_PRICE, TRIPLE_PAYOUTS } from "./slotPrize.ts";
-
-const formatGameTime = (timestamp: number) =>
-  getDateFromMillis(timestamp).toFormat("dd.LL 'в' HH:mm");
 
 const escapeHtml = (text: string) =>
   text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
@@ -15,7 +12,7 @@ const availableSlotSpins = (limits: SlotLimits) =>
   Math.min(limits.windowRemaining + limits.bonusRemaining, limits.weekRemaining);
 
 const nextSlotSpin = (timestamp: number) =>
-  `Следующая крутка ${formatGameTime(timestamp)} (UTC+7).`;
+  `Следующая крутка ${formatTelegramTime(timestamp)}.`;
 
 export const locales = {
   horsesHelp() {
@@ -45,10 +42,10 @@ export const locales = {
   slotLimits(limits: SlotLimits) {
     const windowReset = limits.windowResetsAt === null
       ? "окно начнётся с первой крутки"
-      : `сброс ${formatGameTime(limits.windowResetsAt)}`;
+      : `сброс ${formatTelegramTime(limits.windowResetsAt)}`;
     const weekReset = limits.weekResetsAt === null
       ? "новая неделя начнётся с первой крутки"
-      : `сброс ${formatGameTime(limits.weekResetsAt)}`;
+      : `сброс ${formatTelegramTime(limits.weekResetsAt)}`;
     const bonuses = limits.bonusRemaining > 0
       ? `Бонусных круток — ${limits.bonusRemaining}.`
       : "";
@@ -151,7 +148,7 @@ export const locales = {
   },
 
   freespinQuote(code: string) {
-    return `🎁 Бонус сверх пятичасовой квоты — <code>/redeem ${code}</code> в личке с ботом. Бонус действует 5 часов, крутка стоит как обычная и входит в недельный лимит.`;
+    return `🎁 Восстанови пятичасовой лимит через <code>/redeem ${code}</code> в личке с ботом. Если осталось меньше половины круток, станет половина. Если осталась половина или больше, лимит заполнится целиком.`;
   },
 
   freespinRedeemedQuote() {
@@ -167,8 +164,9 @@ export const locales = {
       `Бары и вишни дают по ${STAKE_PRICE[0]}, лимоны по ${STAKE_PRICE[2]}, семёрки по ${STAKE_PRICE[3]}. За три разных символа выплачивается их сумма.`,
       `За пару к сумме прибавляется ${PAIR_BONUSES[3]} для семёрок, ${PAIR_BONUSES[2]} для лимонов или ${PAIR_BONUSES[0]} для остальных.`,
       "",
-      "/balance — баланс · /limit — крутки и время сброса",
+      "/balance — баланс · /limits — крутки и время сброса",
       "/horse info — скачки · /top — топ группы · /topall — общий топ",
+      "/rename — право менять имя в рейтингах",
       "/slotcleanup — статус очистки слотов в группе",
     ].join("\n");
   },
